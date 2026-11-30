@@ -107,7 +107,8 @@ model Email {
 
   @@unique([batchId, toEmail]) // same address twice in one batch is impossible, even if the API check is skipped
   @@unique([batchId, sequence])
-  @@index([userId, status, scheduledAt]) // Scheduled / Sent tabs, newest or soonest first
+  @@index([userId, status, scheduledAt]) // Scheduled tab: soonest first
+  @@index([userId, status, updatedAt]) // Sent tab: most recently finished first
   @@index([status, scheduledAt]) // startup reconcile: find SCHEDULED rows to re-enqueue
   @@index([senderId])
   @@map("emails")

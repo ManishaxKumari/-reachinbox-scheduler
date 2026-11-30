@@ -1,5 +1,7 @@
 import { API_URL, request, requestNoContent } from "./client";
 import {
+  emailListResponseSchema,
+  type EmailTab,
   meSchema,
   type ScheduleEmailsRequest,
   scheduleEmailsResponseSchema,
@@ -22,7 +24,10 @@ export const api = {
       headers: { "Idempotency-Key": idempotencyKey },
     }),
 
-  searchEmails: ({ q, page, pageSize }: SearchParams, signal?: AbortSignal) =>
+  listEmails: (params: { status: EmailTab; page: number; pageSize: number }, signal?: AbortSignal) =>
+    request("/api/emails", emailListResponseSchema, { query: params, signal }),
+
+  searchEmails:({ q, page, pageSize }: SearchParams, signal?: AbortSignal) =>
     request("/api/emails/search", searchResponseSchema, { query: { q, page, pageSize }, signal }),
 
   slackStatus: (signal?: AbortSignal) => request("/api/slack", slackStatusSchema, { signal }),

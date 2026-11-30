@@ -45,6 +45,29 @@ export const scheduleEmailsResponseSchema = z.object({
 });
 export type ScheduleEmailsResponse = z.infer<typeof scheduleEmailsResponseSchema>;
 
+// ── GET /api/emails?status=scheduled|sent&page=&pageSize= (dashboard tabs) ──
+export type EmailTab = "scheduled" | "sent";
+
+export const emailListItemSchema = z.object({
+  id: z.string(),
+  to: z.string(),
+  subject: z.string(),
+  status: emailStatusSchema,
+  scheduledAt: z.string(),
+  sentAt: z.string().nullable(),
+  previewUrl: z.string().nullable(),
+  lastError: z.string().nullable(),
+});
+export type EmailListItem = z.infer<typeof emailListItemSchema>;
+
+export const emailListResponseSchema = z.object({
+  items: z.array(emailListItemSchema),
+  total: z.number().int(),
+  page: z.number().int(),
+  pageSize: z.number().int(),
+});
+export type EmailListResponse = z.infer<typeof emailListResponseSchema>;
+
 // ── GET /api/emails/search?q=&page=&pageSize= ──
 export const searchResultItemSchema = z.object({
   id: z.string(),

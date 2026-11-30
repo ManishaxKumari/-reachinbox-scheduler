@@ -27,6 +27,10 @@ export function Modal({ open, onClose, title, description, children, footer, cla
       // jsdom (tests) has no showModal(); setting the attribute is enough there.
       if (typeof dialog.showModal === "function") dialog.showModal();
       else dialog.setAttribute("open", "");
+      // showModal() focuses the first focusable element (our Close button). React's autoFocus runs
+      // before that and gets overridden, so a field that should start focused is marked
+      // data-autofocus and focused here, after the dialog is open.
+      dialog.querySelector<HTMLElement>("[data-autofocus]")?.focus();
     } else if (!open && dialog.open) {
       if (typeof dialog.close === "function") dialog.close();
       else dialog.removeAttribute("open");

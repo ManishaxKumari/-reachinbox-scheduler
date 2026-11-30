@@ -130,4 +130,13 @@ describe("Modal", () => {
     await userEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.queryByText("form here")).not.toBeInTheDocument();
   });
+
+  it("focuses the field marked data-autofocus when it opens (not the Close button)", () => {
+    render(
+      <Modal open onClose={() => {}} title="Compose">
+        <Input label="Subject" data-autofocus />
+      </Modal>,
+    );
+    expect(screen.getByLabelText("Subject")).toHaveFocus();
+  });
 });

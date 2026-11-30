@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { env } from "../../config/env";
 import { getUserId } from "../auth/requireAuth";
+import { type EmailListResponse, listEmails, listEmailsQuerySchema } from "./list";
 import { buildScheduleEmailsSchema, idempotencyKeySchema } from "./schema";
 import { scheduleBatch } from "./service";
 
@@ -14,6 +15,13 @@ const STATUS_BY_OUTCOME = {
 } as const;
 
 export const emailsRouter = Router();
+
+// GET /api/emails?status=scheduled|sent&page=1&pageSize=20
+emailsRouter.get("/", async (req, res) => {
+  const query = listEmailsQuerySchema.parse(req.query); // ZodError -> 400
+  const body: EmailListResponse = await listEmails(getUserId(req), query);
+  res.json(body);
+});
 
 emailsRouter.post("/schedule", async (req, res) => {
   // parse() throws a ZodError on bad input; the central error handler turns it into a 400.
