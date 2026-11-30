@@ -1,5 +1,5 @@
 // Integration test against the REAL Redis (docker compose up -d). Postgres and SMTP are faked in
-// memory: what is under test here is the Redis side (Lua limiter + BullMQ delays) across workers.
+// memory: what is under test here is the Redis side (Lua slot reservation + BullMQ delays) across workers.
 import { randomUUID } from "node:crypto";
 import type { Sender } from "@prisma/client";
 import { Queue, type Worker } from "bullmq";
@@ -8,7 +8,7 @@ import pino from "pino";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { EmailForSend } from "../../src/modules/emails/repository";
 import { EMAIL_JOB_NAME, type EmailJobData } from "../../src/queue/emailQueue";
-import { type AcquireResult, counterKeyPrefix, createRateLimiter, gapKey } from "../../src/queue/rateLimiter";
+import { counterKeyPrefix, createRateLimiter, nextSlotKey, type Reservation } from "../../src/queue/rateLimiter";
 import { createEmailWorker, type EmailJobResult, type EmailProcessorDeps, type WorkerRepository } from "../../src/queue/worker";
 
 const REDIS_URL = "redis://localhost:6379";
@@ -33,11 +33,11 @@ function fakeSender(index: number): Sender {
 async function deleteSenderKeys(redis: Redis, senderIds: string[]): Promise<void> {
   for (const id of senderIds) {
     const keys = await redis.keys(`${counterKeyPrefix(id)}*`);
-    await redis.del(gapKey(id), ...keys);
+    await redis.del(nextSlotKey(id), ...keys);
   }
 }
 
-describe("rate limiter script (direct)", () => {
+describe("slot reservation script (direct)", () => {
   const redis = new Redis(REDIS_URL);
   const senderIds: string[] = [];
   const newSender = () => {
@@ -51,72 +51,62 @@ describe("rate limiter script (direct)", () => {
     await redis.quit();
   });
 
-  it("allows exactly `limit` per window, then reports the next window start", async () => {
+  it("gives `limit` immediate slots in the current window, then the start of the next window", async () => {
     const limiter = createRateLimiter(redis, 60_000);
     const sender = newSender();
-    const results = [];
-    for (let i = 0; i < 4; i++) results.push(await limiter.tryAcquire(sender, 3, 0));
+    const slots: Reservation[] = [];
+    for (let i = 0; i < 4; i++) slots.push(await limiter.reserve(sender, 3, 0));
 
-    expect(results.slice(0, 3).every((r) => r.status === "allowed")).toBe(true);
-    const fourth = results[3];
-    expect(fourth?.status).toBe("hourlyCapHit");
-    if (fourth?.status === "hourlyCapHit") {
-      expect(fourth.nextWindowStartMs).toBe((fourth.window + 1) * 60_000);
-      expect(fourth.nextWindowStartMs).toBeGreaterThan(Date.now() - 1000);
-    }
+    const [a, b, c, d] = slots;
+    for (const s of [a, b, c]) expect(s).toMatchObject({ waitMs: 0, capHit: false, window: a?.window });
+    expect(d?.capHit).toBe(true);
+    expect(d?.window).toBe((a?.window ?? 0) + 1);
+    expect(d?.sendAtMs).toBe(d?.windowStartMs); // first moment of the next window
   });
 
-  it("enforces the minimum gap and returns the remaining wait", async () => {
+  it("spaces a sender's slots by the minimum gap, in request order", async () => {
     const limiter = createRateLimiter(redis, 60_000);
     const sender = newSender();
-    expect((await limiter.tryAcquire(sender, 100, 500)).status).toBe("allowed");
-    const second = await limiter.tryAcquire(sender, 100, 500);
-    expect(second.status).toBe("tooSoon");
-    if (second.status === "tooSoon") {
-      expect(second.waitMs).toBeGreaterThan(0);
-      expect(second.waitMs).toBeLessThanOrEqual(500);
-    }
+    const [first, second, third] = [await limiter.reserve(sender, 100, 500), await limiter.reserve(sender, 100, 500), await limiter.reserve(sender, 100, 500)];
+    expect(first?.waitMs).toBe(0);
+    expect((second?.sendAtMs ?? 0) - (first?.sendAtMs ?? 0)).toBe(500);
+    expect((third?.sendAtMs ?? 0) - (second?.sendAtMs ?? 0)).toBe(500);
   });
 
-  it("refund gives a slot back and never goes below zero", async () => {
+  it("refund gives a counted slot back and never goes below zero", async () => {
     const limiter = createRateLimiter(redis, 60_000);
     const sender = newSender();
-    const first = await limiter.tryAcquire(sender, 1, 0);
-    expect(first.status).toBe("allowed");
-    expect((await limiter.tryAcquire(sender, 1, 0)).status).toBe("hourlyCapHit");
-    if (first.status !== "allowed") throw new Error("unreachable");
-
-    await limiter.refund(sender, first.window);
-    expect((await limiter.tryAcquire(sender, 1, 0)).status).toBe("allowed");
-
-    await limiter.refund(sender, 12345); // window that was never used
-    await limiter.refund(sender, 12345);
+    const slot = await limiter.reserve(sender, 5, 0);
+    const key = `${counterKeyPrefix(sender)}${slot.window}`;
+    expect(await redis.get(key)).toBe("1");
+    await limiter.refund(sender, slot.window);
+    expect(await redis.get(key)).toBe("0");
+    await limiter.refund(sender, slot.window);
+    expect(await redis.get(key)).toBe("0");
+    await limiter.refund(sender, 12345); // a window that was never used
     expect(await redis.get(`${counterKeyPrefix(sender)}12345`)).toBeNull();
   });
 
-  it("is atomic under 60 parallel calls from two connections (limit 10)", async () => {
+  it("is atomic under 60 parallel calls from two connections (limit 10): no window ever over 10", async () => {
     const other = new Redis(REDIS_URL);
     const a = createRateLimiter(redis, 60_000);
     const b = createRateLimiter(other, 60_000);
     const sender = newSender();
 
-    const results = await Promise.all(
-      Array.from({ length: 60 }, (_, i) => (i % 2 === 0 ? a : b).tryAcquire(sender, 10, 0)),
-    );
+    const results = await Promise.all(Array.from({ length: 60 }, (_, i) => (i % 2 === 0 ? a : b).reserve(sender, 10, 0)));
     await other.quit();
 
-    const allowedPerWindow = new Map<number, number>();
-    for (const r of results) {
-      if (r.status === "allowed") allowedPerWindow.set(r.window, (allowedPerWindow.get(r.window) ?? 0) + 1);
-    }
-    for (const count of allowedPerWindow.values()) expect(count).toBeLessThanOrEqual(10);
-    if (allowedPerWindow.size === 1) expect([...allowedPerWindow.values()][0]).toBe(10);
+    const perWindow = new Map<number, number>();
+    for (const r of results) perWindow.set(r.window, (perWindow.get(r.window) ?? 0) + 1);
+    expect([...perWindow.values()].every((n) => n <= 10)).toBe(true);
+    expect([...perWindow.values()].reduce((x, y) => x + y, 0)).toBe(60); // every request got a slot: nothing dropped
   });
 });
 
-describe("two workers, one Redis: hourly cap with spill-over", () => {
+describe("two workers, one Redis: cap, gap and spill-over with reserved slots", () => {
   const WINDOW_MS = 3000; // stands in for one hour
   const LIMIT = 3;
+  const GAP_MS = 100;
   const SENDER_COUNT = 2;
   const EMAILS_PER_SENDER = 8; // needs 3 windows per sender at limit 3
   const queueName = `email-send-test-${randomUUID()}`;
@@ -129,18 +119,15 @@ describe("two workers, one Redis: hourly cap with spill-over", () => {
   // In-memory "database". JavaScript runs one statement at a time, so this claim is atomic within the test process.
   const rows = new Map<string, EmailForSend>();
   const sends: { emailId: string; senderId: string }[] = [];
-  const allowed: { senderId: string; window: number }[] = [];
-  const rescheduled: string[] = [];
+  const reservations: { emailId: string; senderId: string; slot: Reservation }[] = [];
+  const reserveCallsPerEmail = new Map<string, number>();
 
   const repo: WorkerRepository = {
     findEmailForSend: async (id) => {
       const row = rows.get(id);
       return row ? { ...row } : null;
     },
-    reschedule: async (id) => {
-      rescheduled.push(id);
-      return rows.get(id)?.status === "SCHEDULED";
-    },
+    reschedule: async (id) => rows.get(id)?.status === "SCHEDULED",
     claimEmail: async (id) => {
       const row = rows.get(id);
       if (row?.status !== "SCHEDULED") return false;
@@ -172,18 +159,27 @@ describe("two workers, one Redis: hourly cap with spill-over", () => {
   // Each worker gets its OWN Redis connections, like two separate processes would.
   function depsForWorker(): EmailProcessorDeps {
     const limiter = createRateLimiter(newConnection(), WINDOW_MS);
+    let currentEmail = "";
     return {
-      repo,
+      repo: {
+        ...repo,
+        findEmailForSend: async (id) => {
+          currentEmail = id;
+          return repo.findEmailForSend(id);
+        },
+      },
       rateLimiter: {
         // Record what the real Lua script answered, to check it afterwards.
-        tryAcquire: async (senderId, hourlyLimit, minGapMs): Promise<AcquireResult> => {
-          const result = await limiter.tryAcquire(senderId, hourlyLimit, minGapMs);
-          if (result.status === "allowed") allowed.push({ senderId, window: result.window });
-          return result;
+        reserve: async (senderId, hourlyLimit, minGapMs) => {
+          const emailId = currentEmail;
+          reserveCallsPerEmail.set(emailId, (reserveCallsPerEmail.get(emailId) ?? 0) + 1);
+          const slot = await limiter.reserve(senderId, hourlyLimit, minGapMs);
+          reservations.push({ emailId, senderId, slot });
+          return slot;
         },
         refund: (senderId, window) => limiter.refund(senderId, window),
       },
-      limits: { maxPerHourPerSender: LIMIT, minGapMs: 0 }, // gap 0 = maximum contention on the counter
+      limits: { maxPerHourPerSender: LIMIT, minGapMs: GAP_MS },
       sendMail: async (sender, mail) => {
         sends.push({ emailId: mail.messageId, senderId: sender.id });
         return { messageId: mail.messageId, previewUrl: null };
@@ -215,8 +211,9 @@ describe("two workers, one Redis: hourly cap with spill-over", () => {
     }
     // Everything due right now: the worst case for the limiter.
     await queue.addBulk([...rows.keys()].map((id) => ({ name: EMAIL_JOB_NAME, data: { emailId: id }, opts: { jobId: id } })));
+    // concurrency 1 per worker so "the email this worker is processing" is unambiguous for the recorder above
     for (let i = 0; i < 2; i++) {
-      workers.push(createEmailWorker(depsForWorker(), { connection: newConnection(), queueName, concurrency: 10 }));
+      workers.push(createEmailWorker(depsForWorker(), { connection: newConnection(), queueName, concurrency: 1 }));
     }
   });
 
@@ -229,7 +226,7 @@ describe("two workers, one Redis: hourly cap with spill-over", () => {
     await redis.quit();
   });
 
-  it("sends every email exactly once and never more than LIMIT per sender per window", async () => {
+  it("sends every email exactly once, never more than LIMIT per sender per window, and delays each job at most once", async () => {
     const total = SENDER_COUNT * EMAILS_PER_SENDER;
     const deadline = Date.now() + 30_000;
     while ([...rows.values()].some((r) => r.status !== "SENT") && Date.now() < deadline) {
@@ -243,31 +240,22 @@ describe("two workers, one Redis: hourly cap with spill-over", () => {
     const counts = await queue.getJobCounts("completed", "failed", "delayed", "waiting", "active");
     expect(counts).toMatchObject({ completed: total, failed: 0, delayed: 0, waiting: 0, active: 0 });
 
-    // At most LIMIT per sender per window, according to the Lua script's own answers...
-    const perWindow = new Map<string, number>();
-    for (const a of allowed) perWindow.set(`${a.senderId}:${a.window}`, (perWindow.get(`${a.senderId}:${a.window}`) ?? 0) + 1);
-    for (const count of perWindow.values()) expect(count).toBeLessThanOrEqual(LIMIT);
+    // M2: the limiter was asked exactly once per email: a delayed job wakes up and uses its slot.
+    expect(reserveCallsPerEmail.size).toBe(total);
+    expect([...reserveCallsPerEmail.values()].every((n) => n === 1)).toBe(true);
 
-    // Every sender's 8 slots were spread over at least ceil(8 / 3) = 3 windows.
     for (const sender of senders) {
-      const mine = allowed.filter((a) => a.senderId === sender.id);
-      expect(mine).toHaveLength(EMAILS_PER_SENDER);
-      expect(new Set(mine.map((a) => a.window)).size).toBeGreaterThanOrEqual(Math.ceil(EMAILS_PER_SENDER / LIMIT));
+      const mine = reservations.filter((r) => r.senderId === sender.id).map((r) => r.slot);
+      // At most LIMIT per window, spread over ceil(8/3) = 3+ windows.
+      const perWindow = new Map<number, number>();
+      for (const s of mine) perWindow.set(s.window, (perWindow.get(s.window) ?? 0) + 1);
+      expect([...perWindow.values()].every((n) => n <= LIMIT)).toBe(true);
+      expect(perWindow.size).toBeGreaterThanOrEqual(Math.ceil(EMAILS_PER_SENDER / LIMIT));
+      // Reserved slots are at least the minimum gap apart.
+      const times = mine.map((s) => s.sendAtMs).sort((a, b) => a - b);
+      for (let i = 1; i < times.length; i++) expect((times[i] ?? 0) - (times[i - 1] ?? 0)).toBeGreaterThanOrEqual(GAP_MS);
     }
 
-    // ...and the counters stored in Redis agree. Only counters still present are checked: each one
-    // expires 2 windows (6 s here) after its last use, so on a slow run the oldest may already be gone.
-    for (const sender of senders) {
-      const keys = await redis.keys(`${counterKeyPrefix(sender.id)}*`);
-      const values = (await Promise.all(keys.map((k) => redis.get(k)))).map(Number);
-      for (const v of values) expect(v).toBeLessThanOrEqual(LIMIT);
-    }
-
-    // The overflow really spilled into later windows instead of failing.
-    expect(rescheduled.length).toBeGreaterThan(0);
-    console.log(
-      `sent=${sends.length} spills=${rescheduled.length} windows used=${perWindow.size} ` +
-        `max per sender-window=${Math.max(...perWindow.values())} jobs=${JSON.stringify(counts)}`,
-    );
+    console.log(`sent=${sends.length} reserve calls=${[...reserveCallsPerEmail.values()].reduce((a, b) => a + b, 0)} jobs=${JSON.stringify(counts)}`);
   });
 });

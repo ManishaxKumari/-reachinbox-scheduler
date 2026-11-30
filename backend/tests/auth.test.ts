@@ -1,8 +1,6 @@
-import type { NextFunction, Request, Response } from "express";
 import { describe, expect, it } from "vitest";
-import { AppError } from "../src/lib/errors";
 import { profileToUser } from "../src/modules/auth/google";
-import { requireAuth } from "../src/modules/auth/requireAuth";
+import { callbackUserProblem } from "../src/modules/slack/oauthState";
 
 describe("profileToUser", () => {
   it("maps Google's profile to our user columns", () => {
@@ -35,37 +33,21 @@ describe("profileToUser", () => {
   });
 });
 
-describe("requireAuth", () => {
-  // Only req.session is read, so a minimal object is enough here.
-  const run = (session: { userId?: string } | undefined) => {
-    const req = { session } as unknown as Request;
-    let nextCalls = 0;
-    const next: NextFunction = () => {
-      nextCalls++;
-    };
-    let error: unknown;
-    try {
-      requireAuth(req, {} as Response, next);
-    } catch (err) {
-      error = err;
-    }
-    return { req, nextCalls, error };
-  };
+// requireAuth now also checks the database, so it is tested over HTTP in tests/integration/auth.int.test.ts.
 
-  it("lets a logged-in request through and exposes the user id", () => {
-    const { req, nextCalls, error } = run({ userId: "u1" });
-    expect(error).toBeUndefined();
-    expect(nextCalls).toBe(1);
-    expect(req.userId).toBe("u1");
+describe("Slack callback: who may finish a connect (callbackUserProblem)", () => {
+  it("accepts the user who started it, with or without a session in development", () => {
+    expect(callbackUserProblem("development", "u1", "u1")).toBeNull();
+    expect(callbackUserProblem("development", undefined, "u1")).toBeNull(); // ngrok domain: no localhost cookie
   });
 
-  it.each([
-    ["no session", undefined],
-    ["a session without a user (e.g. only OAuth state)", {}],
-  ])("rejects %s with 401", (_label, session) => {
-    const { nextCalls, error } = run(session);
-    expect(nextCalls).toBe(0);
-    expect(error).toBeInstanceOf(AppError);
-    expect((error as AppError).statusCode).toBe(401);
+  it("rejects a session that belongs to someone else", () => {
+    expect(callbackUserProblem("development", "attacker", "u1")).toMatch(/different user/);
+    expect(callbackUserProblem("production", "attacker", "u1")).toMatch(/different user/);
+  });
+
+  it("requires the session in production (blocks login CSRF)", () => {
+    expect(callbackUserProblem("production", undefined, "u1")).toMatch(/required in production/);
+    expect(callbackUserProblem("production", "u1", "u1")).toBeNull();
   });
 });

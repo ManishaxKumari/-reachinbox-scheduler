@@ -119,6 +119,23 @@ describe("Google login, sessions, /api/me, logout, CORS", () => {
     expect((await get("/api/me", { cookie })).status).toBe(401); // the old cookie is now useless
   });
 
+  it("a session whose user was deleted gets 401 (not a 500) and the orphaned session is removed", async () => {
+    const ghost = await prisma.user.create({ data: { googleId: `ghost-${randomUUID()}`, email: "g@t.local", name: "Ghost" } });
+    const { cookie, sid } = await loginAs(redis, ghost.id);
+    await prisma.user.delete({ where: { id: ghost.id } });
+
+    expect((await get("/api/emails?status=scheduled", { cookie })).status).toBe(401);
+    expect(await redis.exists(`sess:${sid}`)).toBe(0);
+  });
+
+  it("sends security headers on the API (helmet), but not on Bull Board (its UI needs inline scripts)", async () => {
+    const api = await get("/api/me");
+    expect(api.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(api.headers.get("content-security-policy")).toContain("default-src 'self'");
+    const board = await get("/admin/queues");
+    expect(board.headers.get("content-security-policy")).toBeNull();
+  });
+
   it("CORS: allows the frontend origin with credentials, nobody else", async () => {
     const preflight = (origin: string) =>
       fetch(`${baseUrl}/api/me`, {

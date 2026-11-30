@@ -41,9 +41,15 @@ function main(): void {
 
   process.on("SIGTERM", () => void shutdown("SIGTERM", 0));
   process.on("SIGINT", () => void shutdown("SIGINT", 0));
+  // A bug we didn't catch: log it, then shut down cleanly; the process state can't be trusted anymore.
+  // Jobs this process held come back via BullMQ's stalled-job check.
   process.on("unhandledRejection", (reason) => {
     logger.fatal({ err: reason }, "Unhandled promise rejection");
     void shutdown("unhandledRejection", 1);
+  });
+  process.on("uncaughtException", (err) => {
+    logger.fatal({ err }, "Uncaught exception");
+    void shutdown("uncaughtException", 1);
   });
 }
 

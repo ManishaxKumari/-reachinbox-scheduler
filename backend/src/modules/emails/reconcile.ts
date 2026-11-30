@@ -37,6 +37,7 @@ export interface ReconcileReport {
   staleChecked: number;
   staleMarkedFailed: number;
   staleStillActive: number; // claimed long ago but a worker is still running the job: leave it
+  rowErrors: number; // rows skipped because of an error; the next run retries them
 }
 
 export async function reconcileEmails(deps: ReconcileDeps): Promise<ReconcileReport> {
@@ -47,6 +48,7 @@ export async function reconcileEmails(deps: ReconcileDeps): Promise<ReconcileRep
     staleChecked: 0,
     staleMarkedFailed: 0,
     staleStillActive: 0,
+    rowErrors: 0,
   };
 
   // (a) Every SCHEDULED email must have a live job (waiting, delayed, active...).
@@ -55,17 +57,28 @@ export async function reconcileEmails(deps: ReconcileDeps): Promise<ReconcileRep
     const page = await deps.repo.findScheduledPage(afterId, deps.pageSize);
     if (page.length === 0) break;
 
+    // Ask Redis about the whole page at once instead of one row at a time.
+    const states = await Promise.all(page.map((email) => deps.queue.getJobState(email.id)));
+
     const toEnqueue: ScheduledRef[] = [];
-    for (const email of page) {
-      const state = await deps.queue.getJobState(email.id);
+    for (const [index, email] of page.entries()) {
+      const state = states[index];
       if (state === "unknown") {
         toEnqueue.push(email); // job lost (Redis flushed) or never added (crash after commit)
         report.requeuedMissing++;
       } else if (state === "completed" || state === "failed") {
         // An old finished job with this id would make the re-add a silent no-op, so remove it first.
-        await deps.queue.remove(email.id);
-        toEnqueue.push(email);
-        report.requeuedFinished++;
+        // Another API instance may be reconciling at the same moment: re-check right before removing,
+        // and treat a failure on one row as "skip it this time", never as "abort the whole run".
+        try {
+          const current = await deps.queue.getJobState(email.id);
+          if (current === "completed" || current === "failed") await deps.queue.remove(email.id);
+          toEnqueue.push(email); // if the other instance already re-added it, this add is a no-op
+          report.requeuedFinished++;
+        } catch (err) {
+          report.rowErrors++;
+          deps.logger.warn({ err, emailId: email.id }, "Reconcile skipped a row; the next run retries it");
+        }
       }
     }
     // Same jobId and delay = max(0, scheduledAt - now) as the original enqueue (see service.ts).
@@ -85,8 +98,9 @@ export async function reconcileEmails(deps: ReconcileDeps): Promise<ReconcileRep
     const page = await deps.repo.findStaleProcessingPage(updatedBefore, afterId, deps.pageSize);
     if (page.length === 0) break;
 
-    for (const { id } of page) {
-      if ((await deps.queue.getJobState(id)) === "active") {
+    const staleStates = await Promise.all(page.map(({ id }) => deps.queue.getJobState(id)));
+    for (const [index, { id }] of page.entries()) {
+      if (staleStates[index] === "active") {
         report.staleStillActive++; // a live worker holds the lock: not abandoned
         continue;
       }

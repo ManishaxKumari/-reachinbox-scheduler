@@ -20,9 +20,14 @@ const EnvSchema = z.object({
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace"]).default("info"),
   // Max size of a JSON request body. A batch of a few thousand recipients needs more than Express's 100kb default.
   HTTP_BODY_LIMIT: z.string().default("2mb"),
-  FRONTEND_URL: z.url(),
+  // Reduced to its origin ("http://localhost:5173/" -> "http://localhost:5173"): CORS compares origins
+  // exactly, and redirects append paths, so a trailing slash would break both.
+  FRONTEND_URL: z.url().transform((url) => new URL(url).origin),
 
   DATABASE_URL: z.url(),
+  // Postgres connections per process. Unset = WORKER_CONCURRENCY + 5, so every parallel job can get a
+  // connection. Keep (processes x pool size) under Postgres max_connections (100 by default).
+  DB_POOL_SIZE: positiveInt.max(200).optional(),
   REDIS_URL: z.url(),
   ES_URL: z.url(),
   // Name of the search alias. The real index behind it is versioned ("emails-v1", ...), see esIndex.ts.
@@ -43,6 +48,11 @@ const EnvSchema = z.object({
   MAX_BATCH_SIZE: positiveInt.default(5000), // most recipients accepted in one schedule request
   EMAIL_MAX_ATTEMPTS: positiveInt.max(20).default(5), // BullMQ attempts per email (first try + retries)
   EMAIL_BACKOFF_MS: positiveInt.default(30_000), // first retry delay; doubles each retry (exponential)
+
+  // HTTP abuse limits (per minute, counted in Redis so they hold across API instances).
+  AUTH_RATE_LIMIT_PER_MIN: positiveInt.default(30), // /auth/* requests per IP
+  ADMIN_LOGIN_FAILURES_PER_MIN: positiveInt.default(10), // wrong Bull Board passwords per IP
+  SCHEDULE_RATE_LIMIT_PER_MIN: positiveInt.default(20), // POST /api/emails/schedule per user
 
   // Google and Slack OAuth are mandatory parts of the assignment.
   GOOGLE_CLIENT_ID: nonEmpty,

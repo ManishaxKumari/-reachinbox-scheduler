@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import cors from "cors";
 import express from "express";
+import helmet from "helmet";
 import passport from "passport";
 import { pinoHttp } from "pino-http";
 import { env } from "./config/env";
 import { errorHandler, notFoundHandler } from "./lib/errors";
+import { createLimiter } from "./lib/httpRateLimit";
+import { redis } from "./lib/redis";
 import { logger } from "./lib/logger";
 import { BULL_BOARD_PATH, bullBoardAuth, createBullBoardRouter } from "./modules/admin/bullBoard";
 import { configureGoogleStrategy } from "./modules/auth/google";
@@ -48,6 +51,11 @@ export function createApp(): express.Express {
     }),
   );
 
+  // Security headers (no sniffing, no framing, strict referrer, HSTS in production...). Skipped for
+  // Bull Board, whose UI relies on inline scripts that helmet's Content-Security-Policy would block.
+  const securityHeaders = helmet();
+  app.use((req, res, next) => (req.path.startsWith(BULL_BOARD_PATH) ? next() : securityHeaders(req, res, next)));
+
   // Only the React app's origin may call the API from a browser, and it may send its cookie
   // (credentials). Any other site's JavaScript gets no CORS headers, so the browser blocks the response.
   app.use(cors({ origin: env.FRONTEND_URL, credentials: true }));
@@ -56,11 +64,14 @@ export function createApp(): express.Express {
   // No session on /health or /admin: health must work even if the session store (Redis) is down,
   // and Bull Board uses its own basic auth.
   app.use("/health", healthRouter);
-  app.use(BULL_BOARD_PATH, bullBoardAuth, createBullBoardRouter());
+  // Wrong Bull Board passwords are limited per IP (successful requests don't count, so the UI's polling is fine).
+  const adminLoginLimiter = createLimiter({ name: "admin-login", perMinute: env.ADMIN_LOGIN_FAILURES_PER_MIN, countOnlyFailures: true, redis });
+  app.use(BULL_BOARD_PATH, adminLoginLimiter, bullBoardAuth, createBullBoardRouter());
 
   configureGoogleStrategy();
   app.use(["/auth", "/api"], sessionMiddleware, passport.initialize());
 
+  app.use("/auth", createLimiter({ name: "auth", perMinute: env.AUTH_RATE_LIMIT_PER_MIN, redis }));
   app.use("/auth/slack", slackAuthRouter); // before /auth so its own paths are matched here
   app.use("/auth", authRouter);
   app.use("/api/me", meRouter);

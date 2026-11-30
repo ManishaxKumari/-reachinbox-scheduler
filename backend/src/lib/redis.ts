@@ -21,5 +21,7 @@ export function createRedisConnection(mode: "wait" | "failFast" = "wait"): Redis
   return connection;
 }
 
-// Shared connection for normal commands (health check now, rate limiter later).
-export const redis = createRedisConnection();
+// Shared connection for short, non-blocking commands (health check, HTTP rate limits, scripts).
+// Fail-fast on purpose: while Redis is down, each command is rejected after one reconnect attempt
+// instead of waiting in ioredis' offline queue forever, which would grow with every health poll.
+export const redis = createRedisConnection("failFast");

@@ -9,6 +9,9 @@ export const EMAIL_JOB_NAME = "send";
 // so the database stays the single source of truth (e.g. a spilled scheduledAt).
 export interface EmailJobData {
   emailId: string;
+  // Set by the worker when the rate limiter gave this job a send slot in the future (see worker.ts).
+  // `attempt` ties it to one BullMQ attempt, so a retry after a failure must reserve a new slot.
+  reservation?: { sendAtMs: number; window: number; attempt: number };
 }
 
 export const emailJobOptions: JobsOptions = {

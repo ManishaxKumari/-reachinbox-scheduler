@@ -5,7 +5,7 @@ import { logger } from "../../lib/logger";
 import { requireAuth, getUserId } from "../auth/requireAuth";
 import { sessionRedis } from "../auth/session";
 import { getSlackStatus, revokeConnection, saveConnection, type SlackStatus } from "./connection";
-import { consumeOAuthState, createOAuthState } from "./oauthState";
+import { callbackUserProblem, consumeOAuthState, createOAuthState } from "./oauthState";
 import { exchangeCode, revokeToken } from "./slackApi";
 
 const SLACK_AUTHORIZE_URL = "https://slack.com/oauth/v2/authorize";
@@ -50,9 +50,10 @@ slackAuthRouter.get("/callback", async (req, res) => {
     res.redirect(backToDashboard("error"));
     return;
   }
-  // If the callback does carry a session (same domain, e.g. in production), it must be the same user.
-  if (req.session?.userId && req.session.userId !== userId) {
-    logger.warn({ userId }, "Slack callback state belongs to a different user than the session");
+  // Same-user check: required in production, applied locally whenever a session is present.
+  const problem = callbackUserProblem(env.NODE_ENV, req.session?.userId, userId);
+  if (problem) {
+    logger.warn({ userId, problem }, "Slack callback rejected");
     res.redirect(backToDashboard("error"));
     return;
   }

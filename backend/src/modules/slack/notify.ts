@@ -39,7 +39,8 @@ export interface SlackNotifierDeps {
   findActiveWebhook: (userId: string) => Promise<{ webhookUrl: string } | null>;
   markWebhookGone: (userId: string) => Promise<void>;
   postWebhookMessage: (webhookUrl: string, message: { text: string }) => Promise<void>;
-  redis: Pick<Redis, "set" | "del">;
+  // The only two Redis operations the notifier needs (a small interface: easy to fake in tests).
+  dedupe: { claim: (key: string, ttlSeconds: number) => Promise<boolean>; release: (key: string) => Promise<void> };
   dedupeTtlSeconds: number;
   logger: Logger;
 }
@@ -57,14 +58,13 @@ export function createSlackNotifier(deps: SlackNotifierDeps) {
 
       // SET NX = "set only if it does not exist": atomic, so exactly one caller wins per window.
       const key = alertDedupeKey(alert);
-      const won = await deps.redis.set(key, "1", "EX", deps.dedupeTtlSeconds, "NX");
-      if (won !== "OK") return; // someone already alerted for this sender and window
+      if (!(await deps.dedupe.claim(key, deps.dedupeTtlSeconds))) return; // someone already alerted for this sender and window
 
       try {
         await deps.postWebhookMessage(connection.webhookUrl, buildLimitMessage(alert));
         log.info("Slack rate-limit alert sent");
       } catch (err) {
-        await deps.redis.del(key); // let the next spill in this window try again
+        await deps.dedupe.release(key); // let the next spill in this window try again
         if (isWebhookGone(err)) {
           await deps.markWebhookGone(alert.userId);
           log.warn({ err }, "Slack webhook is gone; connection marked as revoked");
@@ -83,7 +83,13 @@ export function defaultSlackNotifier(redis: Redis) {
     findActiveWebhook,
     markWebhookGone,
     postWebhookMessage,
-    redis,
+    dedupe: {
+      // SET key 1 EX ttl NX: "OK" only for the first caller; null when the key already exists.
+      claim: async (key, ttlSeconds) => (await redis.set(key, "1", "EX", ttlSeconds, "NX")) === "OK",
+      release: async (key) => {
+        await redis.del(key);
+      },
+    },
     dedupeTtlSeconds: Math.ceil(env.RATE_LIMIT_WINDOW_MS / 1000), // = 3600 with the normal 1-hour window
     logger,
   });

@@ -3,13 +3,17 @@ import { DelayedError, UnrecoverableError } from "bullmq";
 import pino from "pino";
 import { describe, expect, it, vi } from "vitest";
 import type { EmailForSend, EmailRepository } from "../src/modules/emails/repository";
-import type { AcquireResult, RateLimiter } from "../src/queue/rateLimiter";
+import type { EmailJobData } from "../src/queue/emailQueue";
+import type { RateLimiter, Reservation } from "../src/queue/rateLimiter";
 import { createEmailProcessor, type EmailJob, type EmailProcessorDeps } from "../src/queue/worker";
 
 const EMAIL_ID = "11111111-1111-4111-8111-111111111111";
 const TOKEN = "lock-token";
 const NOW = new Date("2026-12-01T10:00:00.000Z");
 const WINDOW = 490_000; // any window number; the limiter is faked here
+const WINDOW_MS = 3_600_000;
+// "Send right now" reservation (the default answer of the fake limiter).
+const NOW_SLOT: Reservation = { sendAtMs: NOW.getTime(), waitMs: 0, window: WINDOW, windowStartMs: WINDOW * WINDOW_MS, capHit: false };
 const LIMITS = { maxPerHourPerSender: 200, minGapMs: 2000 };
 
 const sender: Sender = {
@@ -40,10 +44,11 @@ function scheduledEmail(overrides: Partial<EmailForSend> = {}): EmailForSend {
   };
 }
 
-function job(attemptsMade = 0, attempts = 5) {
+function job(attemptsMade = 0, attempts = 5, data: EmailJobData = { emailId: EMAIL_ID }) {
   const moveToDelayed = vi.fn<EmailJob["moveToDelayed"]>().mockResolvedValue(undefined);
-  const value: EmailJob = { id: EMAIL_ID, data: { emailId: EMAIL_ID }, attemptsMade, opts: { attempts }, moveToDelayed };
-  return { job: value, moveToDelayed };
+  const updateData = vi.fn<EmailJob["updateData"]>().mockResolvedValue(undefined);
+  const value: EmailJob = { id: EMAIL_ID, data, attemptsMade, opts: { attempts }, moveToDelayed, updateData };
+  return { job: value, moveToDelayed, updateData };
 }
 
 interface SetupOptions {
@@ -51,7 +56,7 @@ interface SetupOptions {
   claimed?: boolean;
   sendError?: unknown;
   markSentError?: unknown;
-  acquire?: AcquireResult;
+  reservation?: Reservation;
 }
 
 // Fake repository, limiter and mailer whose every call is recorded, so each test can check what happened.
@@ -69,7 +74,7 @@ function setup(options: SetupOptions = {}) {
     markFailed: vi.fn<EmailRepository["markFailed"]>().mockResolvedValue(true),
   };
   const rateLimiter = {
-    tryAcquire: vi.fn<RateLimiter["tryAcquire"]>().mockResolvedValue(options.acquire ?? { status: "allowed", window: WINDOW }),
+    reserve: vi.fn<RateLimiter["reserve"]>().mockResolvedValue(options.reservation ?? NOW_SLOT),
     refund: vi.fn<RateLimiter["refund"]>().mockResolvedValue(undefined),
   };
   const sendMail = options.sendError
@@ -127,7 +132,7 @@ describe("email worker processor: sending and idempotency", () => {
   it("skips without sending when the row no longer exists", async () => {
     const { repo, sendMail, rateLimiter, process } = setup({ email: null });
     expect(await process(job().job, TOKEN)).toEqual({ outcome: "skipped", reason: "not-found" });
-    expect(rateLimiter.tryAcquire).not.toHaveBeenCalled();
+    expect(rateLimiter.reserve).not.toHaveBeenCalled();
     expect(repo.claimEmail).not.toHaveBeenCalled();
     expect(sendMail).not.toHaveBeenCalled();
   });
@@ -135,7 +140,7 @@ describe("email worker processor: sending and idempotency", () => {
   it.each(["SENT", "FAILED", "PROCESSING"] as const)("skips an email that is already %s (never resends)", async (status) => {
     const { repo, sendMail, rateLimiter, process } = setup({ email: scheduledEmail({ status }) });
     expect(await process(job().job, TOKEN)).toEqual({ outcome: "skipped", reason: `status-${status}` });
-    expect(rateLimiter.tryAcquire).not.toHaveBeenCalled(); // no slot taken for nothing
+    expect(rateLimiter.reserve).not.toHaveBeenCalled(); // no slot taken for nothing
     expect(repo.claimEmail).not.toHaveBeenCalled();
     expect(sendMail).not.toHaveBeenCalled();
   });
@@ -192,56 +197,83 @@ describe("email worker processor: sending and idempotency", () => {
   });
 });
 
-describe("email worker processor: rate limiting", () => {
+describe("email worker processor: rate limiting with reserved slots", () => {
   it("uses the stricter of the env sender cap and the batch hourly limit", async () => {
     const low = setup({ email: scheduledEmail({ batchHourlyLimit: 10 }) });
     await low.process(job().job, TOKEN);
-    expect(low.rateLimiter.tryAcquire).toHaveBeenCalledWith("s1", 10, LIMITS.minGapMs);
+    expect(low.rateLimiter.reserve).toHaveBeenCalledWith("s1", 10, LIMITS.minGapMs);
 
     const high = setup({ email: scheduledEmail({ batchHourlyLimit: 5000 }) });
     await high.process(job().job, TOKEN);
-    expect(high.rateLimiter.tryAcquire).toHaveBeenCalledWith("s1", LIMITS.maxPerHourPerSender, LIMITS.minGapMs);
+    expect(high.rateLimiter.reserve).toHaveBeenCalledWith("s1", LIMITS.maxPerHourPerSender, LIMITS.minGapMs);
   });
 
-  it("too soon: delays the job by the remaining gap, without claiming or using an attempt", async () => {
-    const { repo, sendMail, process } = setup({ acquire: { status: "tooSoon", waitMs: 750 } });
-    const { job: j, moveToDelayed } = job();
+  it("slot in the future: stores the reservation on the job, delays once to exactly that time, no claim", async () => {
+    const sendAtMs = NOW.getTime() + 4000;
+    const { repo, sendMail, notifyRateLimited, process } = setup({
+      reservation: { ...NOW_SLOT, sendAtMs, waitMs: 4000 },
+    });
+    const { job: j, moveToDelayed, updateData } = job(2);
 
-    await expect(process(j, TOKEN)).rejects.toBeInstanceOf(DelayedError);
-    expect(moveToDelayed).toHaveBeenCalledWith(NOW.getTime() + 750, TOKEN);
+    await expect(process(j, TOKEN)).rejects.toBeInstanceOf(DelayedError); // not a failure: no attempt used
+    expect(updateData).toHaveBeenCalledWith({ emailId: EMAIL_ID, reservation: { sendAtMs, window: WINDOW, attempt: 2 } });
+    expect(moveToDelayed).toHaveBeenCalledWith(sendAtMs, TOKEN);
+    expect(repo.reschedule).toHaveBeenCalledWith(EMAIL_ID, new Date(sendAtMs)); // >= 1 s: shown in the UI
     expect(repo.claimEmail).not.toHaveBeenCalled(); // row stays SCHEDULED for the next run
-    expect(repo.reschedule).not.toHaveBeenCalled();
     expect(sendMail).not.toHaveBeenCalled();
+    expect(notifyRateLimited).not.toHaveBeenCalled(); // just the min gap, not a full window
   });
 
-  it("cap hit: moves to the next window + order offset, updates scheduledAt, does not claim", async () => {
-    const nextWindowStartMs = Date.parse("2026-12-01T11:00:00.000Z");
-    const { repo, sendMail, indexEmail, notifyRateLimited, process } = setup({
-      acquire: { status: "hourlyCapHit", window: WINDOW, nextWindowStartMs },
+  it("short gap waits are not written to the database", async () => {
+    const { repo, process } = setup({ reservation: { ...NOW_SLOT, sendAtMs: NOW.getTime() + 300, waitMs: 300 } });
+    await expect(process(job().job, TOKEN)).rejects.toBeInstanceOf(DelayedError);
+    expect(repo.reschedule).not.toHaveBeenCalled();
+  });
+
+  it("woken for its own reservation: sends WITHOUT asking the limiter again (one delay per job)", async () => {
+    const reservation = { sendAtMs: NOW.getTime() - 10, window: WINDOW + 1, attempt: 0 };
+    const { rateLimiter, sendMail, process } = setup();
+    const result = await process(job(0, 5, { emailId: EMAIL_ID, reservation }).job, TOKEN);
+    expect(result.outcome).toBe("sent");
+    expect(rateLimiter.reserve).not.toHaveBeenCalled();
+    expect(sendMail).toHaveBeenCalledOnce();
+  });
+
+  it("woken too early for its reservation: goes back to sleep until the slot", async () => {
+    const reservation = { sendAtMs: NOW.getTime() + 5000, window: WINDOW, attempt: 0 };
+    const { rateLimiter, process } = setup();
+    const { job: j, moveToDelayed } = job(0, 5, { emailId: EMAIL_ID, reservation });
+    await expect(process(j, TOKEN)).rejects.toBeInstanceOf(DelayedError);
+    expect(moveToDelayed).toHaveBeenCalledWith(reservation.sendAtMs, TOKEN);
+    expect(rateLimiter.reserve).not.toHaveBeenCalled();
+  });
+
+  it("a reservation from an earlier attempt is ignored: a retry must get a new slot", async () => {
+    const stale = { sendAtMs: NOW.getTime() - 60_000, window: WINDOW - 1, attempt: 0 };
+    const { rateLimiter, process } = setup();
+    await process(job(1, 5, { emailId: EMAIL_ID, reservation: stale }).job, TOKEN); // attempt 2 now
+    expect(rateLimiter.reserve).toHaveBeenCalledOnce();
+  });
+
+  it("full window skipped: delayed to the next window, scheduledAt updated, owner alerted on Slack", async () => {
+    const windowStartMs = Date.parse("2026-12-01T11:00:00.000Z");
+    const { repo, indexEmail, notifyRateLimited, sendMail, process } = setup({
+      reservation: { sendAtMs: windowStartMs, waitMs: windowStartMs - NOW.getTime(), window: WINDOW + 1, windowStartMs, capHit: true },
     });
     const { job: j, moveToDelayed } = job();
 
     await expect(process(j, TOKEN)).rejects.toBeInstanceOf(DelayedError);
-    const expectedRunAt = nextWindowStartMs + (1234 % 1000) * 5; // sequence 1234 -> +1170 ms
-    expect(repo.reschedule).toHaveBeenCalledWith(EMAIL_ID, new Date(expectedRunAt));
-    expect(moveToDelayed).toHaveBeenCalledWith(expectedRunAt, TOKEN);
+    expect(repo.reschedule).toHaveBeenCalledWith(EMAIL_ID, new Date(windowStartMs));
+    expect(moveToDelayed).toHaveBeenCalledWith(windowStartMs, TOKEN);
     expect(indexEmail).toHaveBeenCalledWith(EMAIL_ID);
-    expect(repo.claimEmail).not.toHaveBeenCalled();
     expect(sendMail).not.toHaveBeenCalled();
-    // The email's owner gets the Slack alert for this sender and window.
     expect(notifyRateLimited).toHaveBeenCalledWith({
       userId: "user-1",
       senderId: "s1",
       senderEmail: "s1@ethereal.email",
       hourlyLimit: 50,
-      window: WINDOW,
-      resumesAt: new Date(nextWindowStartMs),
+      window: WINDOW, // the window that was full
+      resumesAt: new Date(windowStartMs),
     });
-  });
-
-  it("does not alert Slack for a short min-gap delay", async () => {
-    const { notifyRateLimited, process } = setup({ acquire: { status: "tooSoon", waitMs: 100 } });
-    await expect(process(job().job, TOKEN)).rejects.toBeInstanceOf(DelayedError);
-    expect(notifyRateLimited).not.toHaveBeenCalled();
   });
 });

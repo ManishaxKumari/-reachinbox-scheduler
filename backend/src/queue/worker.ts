@@ -16,17 +16,18 @@ import { createRateLimiter, type RateLimiter } from "./rateLimiter";
 // the lock expires and the job is treated as "stalled" and handed to another worker.
 const LOCK_DURATION_MS = 60_000;
 
-// When a whole backlog spills into the next window, spread it by sequence (5 ms apart, repeating
-// every 1000) so the original order is kept as much as possible instead of all waking at once.
-const SPILL_SPACING_MS = 5;
-const SPILL_ORDER_CYCLE = 1000;
+// A reserved slot this close to "now" counts as "send now" (avoids a pointless delay of a few ms).
+const SEND_NOW_TOLERANCE_MS = 50;
+// Only waits at least this long are written to the email's scheduledAt (so the Scheduled tab shows
+// the real time); shorter gap waits would just be extra database writes.
+const SHOW_DELAY_IN_UI_MS = 1000;
 
 export type EmailJobResult =
   | { outcome: "sent"; messageId: string; previewUrl: string | null }
   | { outcome: "skipped"; reason: string };
 
 // Only the parts of a BullMQ job the processor uses (lets tests pass a plain object).
-export type EmailJob = Pick<Job<EmailJobData>, "id" | "data" | "attemptsMade" | "opts" | "moveToDelayed">;
+export type EmailJob = Pick<Job<EmailJobData>, "id" | "data" | "attemptsMade" | "opts" | "moveToDelayed" | "updateData">;
 
 export interface RateLimits {
   maxPerHourPerSender: number; // env MAX_EMAILS_PER_HOUR_PER_SENDER: hard cap per sending account
@@ -74,43 +75,56 @@ export function createEmailProcessor(deps: EmailProcessorDeps) {
     }
     const senderId = email.sender.id;
 
-    // 2. Rate limit (atomic in Redis, shared by every worker process).
+    // 2. Rate limit: get a send slot (atomic in Redis, shared by every worker process).
     // Runs BEFORE the claim: a postponed job must leave the row SCHEDULED, or its next run would
     // find it PROCESSING and skip it forever. DelayedError tells BullMQ this is not a failure,
     // so no retry attempt is used up.
-    // The effective cap is the stricter of the sender cap (env) and this batch's hourly limit.
-    const hourlyLimit = Math.min(deps.limits.maxPerHourPerSender, email.batchHourlyLimit);
-    const slot = await deps.rateLimiter.tryAcquire(senderId, hourlyLimit, deps.limits.minGapMs);
+    let window: number; // the rate-limit window this send is counted in (needed for refunds)
+    const reserved = job.data.reservation;
+    const nowMs = deps.now().getTime();
 
-    if (slot.status === "tooSoon") {
-      // Same sender sent less than minGapMs ago: try again exactly when the gap ends.
-      await job.moveToDelayed(deps.now().getTime() + slot.waitMs, token);
-      throw new DelayedError();
-    }
+    if (reserved && reserved.attempt === job.attemptsMade) {
+      // Woken up for a slot reserved earlier in this same attempt: it is already counted, so don't
+      // ask the limiter again (that is what keeps each job to a single delay).
+      if (reserved.sendAtMs - nowMs > SEND_NOW_TOLERANCE_MS) {
+        await job.moveToDelayed(reserved.sendAtMs, token); // woke too early: wait for the slot
+        throw new DelayedError();
+      }
+      window = reserved.window;
+    } else {
+      // The effective cap is the stricter of the sender cap (env) and this batch's hourly limit.
+      const hourlyLimit = Math.min(deps.limits.maxPerHourPerSender, email.batchHourlyLimit);
+      const slot = await deps.rateLimiter.reserve(senderId, hourlyLimit, deps.limits.minGapMs);
+      window = slot.window;
 
-    if (slot.status === "hourlyCapHit") {
-      // Window full: push to the start of the next window, never drop or fail.
-      const runAt = slot.nextWindowStartMs + (email.sequence % SPILL_ORDER_CYCLE) * SPILL_SPACING_MS;
-      await deps.repo.reschedule(emailId, new Date(runAt));
-      deps.indexEmail(emailId);
-      // Tell the email's owner on Slack (at most once per sender per window, see slack/notify.ts).
-      deps.notifyRateLimited({
-        userId: email.userId,
-        senderId,
-        senderEmail: email.sender.email,
-        hourlyLimit,
-        window: slot.window,
-        resumesAt: new Date(slot.nextWindowStartMs),
-      });
-      log.info({ senderId, hourlyLimit, runAt: new Date(runAt).toISOString() }, "Hourly cap hit; moved to next window");
-      await job.moveToDelayed(runAt, token);
-      throw new DelayedError();
+      if (slot.waitMs > SEND_NOW_TOLERANCE_MS) {
+        // Remember the reservation on the job, then sleep until exactly that moment.
+        await job.updateData({ emailId, reservation: { sendAtMs: slot.sendAtMs, window: slot.window, attempt: job.attemptsMade } });
+        if (slot.waitMs >= SHOW_DELAY_IN_UI_MS) {
+          await deps.repo.reschedule(emailId, new Date(slot.sendAtMs)); // Scheduled tab shows the real time
+          deps.indexEmail(emailId);
+        }
+        if (slot.capHit) {
+          // A full window was skipped: tell the owner on Slack (once per sender per window, see slack/notify.ts).
+          deps.notifyRateLimited({
+            userId: email.userId,
+            senderId,
+            senderEmail: email.sender.email,
+            hourlyLimit,
+            window: slot.window - 1,
+            resumesAt: new Date(slot.windowStartMs),
+          });
+        }
+        log.info({ senderId, hourlyLimit, sendAt: new Date(slot.sendAtMs).toISOString(), capHit: slot.capHit }, "Send slot reserved for later");
+        await job.moveToDelayed(slot.sendAtMs, token);
+        throw new DelayedError();
+      }
     }
 
     // 1b. Claim (compare-and-set). Exactly one worker can win; everyone else stops here.
     const claimed = await deps.repo.claimEmail(emailId);
     if (!claimed) {
-      await deps.rateLimiter.refund(senderId, slot.window); // we took a slot but will not send
+      await deps.rateLimiter.refund(senderId, window); // we took a slot but will not send
       log.warn("Claim lost: another worker owns this email");
       return { outcome: "skipped", reason: "claim-lost" };
     }
@@ -131,7 +145,7 @@ export function createEmailProcessor(deps: EmailProcessorDeps) {
         // The server rejected it outright, so nothing was sent: give the slot back.
         // Temporary errors keep the slot, because a timeout may still have delivered the message;
         // counting it is the safe side of the limit.
-        await deps.rateLimiter.refund(senderId, slot.window);
+        await deps.rateLimiter.refund(senderId, window);
       }
       if (permanent || attempt >= maxAttempts) {
         await deps.repo.markFailed(emailId, reason);
@@ -157,7 +171,7 @@ export function createEmailProcessor(deps: EmailProcessorDeps) {
     }
     deps.indexEmail(emailId); // fire and forget: search must never block or break sending
 
-    log.info({ senderId, window: slot.window, previewUrl: sent.previewUrl }, "Email sent");
+    log.info({ senderId, window, previewUrl: sent.previewUrl }, "Email sent");
     return { outcome: "sent", messageId: sent.messageId, previewUrl: sent.previewUrl };
   };
 }

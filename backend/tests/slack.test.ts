@@ -40,14 +40,17 @@ describe("isWebhookGone", () => {
 
 // Fakes: an in-memory "Redis" with real NX semantics, and recorded webhook posts.
 function setup(options: { connected?: boolean; postError?: unknown } = {}) {
-  const keys = new Map<string, string>();
-  const redis = {
-    set: vi.fn(async (key: string, value: string, ..._rest: unknown[]) => {
-      if (keys.has(key)) return null;
-      keys.set(key, value);
-      return "OK" as const;
-    }),
-    del: vi.fn(async (key: string) => (keys.delete(key) ? 1 : 0)),
+  const keys = new Set<string>();
+  // Same semantics as SET NX: only the first claim of a key wins.
+  const dedupe: SlackNotifierDeps["dedupe"] = {
+    claim: async (key) => {
+      if (keys.has(key)) return false;
+      keys.add(key);
+      return true;
+    },
+    release: async (key) => {
+      keys.delete(key);
+    },
   };
   const deps = {
     findActiveWebhook: vi.fn(async () => (options.connected === false ? null : { webhookUrl: "https://hooks.slack.test/T1" })),
@@ -57,7 +60,7 @@ function setup(options: { connected?: boolean; postError?: unknown } = {}) {
           throw options.postError;
         })
       : vi.fn(async (_url: string, _msg: { text: string }) => {}),
-    redis: redis as unknown as SlackNotifierDeps["redis"],
+    dedupe,
     dedupeTtlSeconds: 3600,
     logger: pino({ level: "silent" }),
   };

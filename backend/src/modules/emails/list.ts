@@ -46,7 +46,9 @@ const TAB_ORDER: Record<ListEmailsQuery["status"], Prisma.EmailOrderByWithRelati
 export async function listEmails(userId: string, query: ListEmailsQuery): Promise<EmailListResponse> {
   const where: Prisma.EmailWhereInput = { userId, status: { in: TAB_STATUSES[query.status] } };
 
-  // Count and page in one transaction so "total" matches the rows of the same moment.
+  // Count and page from ONE snapshot, so "total" matches the rows. Postgres' default isolation
+  // (read committed) gives each statement its own snapshot; repeatable read shares one for the whole
+  // transaction, so a status change between the two queries can't make them disagree.
   // The subject lives on the batch: Prisma loads it with one extra query for the whole page (no N+1).
   const [total, rows] = await prisma.$transaction([
     prisma.email.count({ where }),
@@ -66,7 +68,7 @@ export async function listEmails(userId: string, query: ListEmailsQuery): Promis
         batch: { select: { subject: true } },
       },
     }),
-  ]);
+  ], { isolationLevel: "RepeatableRead" });
 
   return {
     items: rows.map((row) => ({

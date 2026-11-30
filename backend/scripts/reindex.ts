@@ -46,12 +46,18 @@ async function main(): Promise<void> {
 
   // Catch-up: anything updated since we started may have been written to the old index only.
   // External versions make this safe: ES keeps whichever copy is newest.
-  const changed = await loadEmailsUpdatedSince(startedAt);
   const caughtUp: BulkResult = { indexed: 0, alreadyCurrent: 0, failed: 0 };
-  for (let i = 0; i < changed.length; i += PAGE_SIZE) {
-    add(caughtUp, await bulkIndexEmails(es, alias, changed.slice(i, i + PAGE_SIZE), true));
+  let changedCount = 0;
+  let afterChanged: string | undefined;
+  for (;;) {
+    const page = await loadEmailsUpdatedSince(startedAt, afterChanged, PAGE_SIZE); // paged: bounded memory
+    if (page.length === 0) break;
+    add(caughtUp, await bulkIndexEmails(es, alias, page, true));
+    changedCount += page.length;
+    afterChanged = page[page.length - 1]?.id;
+    if (page.length < PAGE_SIZE) break;
   }
-  console.log(`4. catch-up for ${changed.length} changed email(s): ${JSON.stringify(caughtUp)}`);
+  console.log(`4. catch-up for ${changedCount} changed email(s): ${JSON.stringify(caughtUp)}`);
 
   await es.indices.refresh({ index: alias });
   const count = await es.count({ index: alias });

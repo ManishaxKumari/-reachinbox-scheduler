@@ -67,6 +67,9 @@ model Batch {
   // From the Idempotency-Key header: a repeated submit with the same key returns the existing batch
   // instead of scheduling everything twice. Postgres allows many NULLs in a unique index, so it is optional.
   idempotencyKey String?
+  // SHA-256 of the request body. Same key + different body = the key was reused by mistake: refuse (409)
+  // instead of silently returning the old batch.
+  requestHash    String?
   subject        String
   body           String
   startAt        DateTime @db.Timestamptz(3)
@@ -99,6 +102,10 @@ model Email {
   lastError   String?
   createdAt   DateTime    @default(now()) @db.Timestamptz(3)
   updatedAt   DateTime    @updatedAt @db.Timestamptz(3)
+  // +1 on every UPDATE, done by a Postgres trigger (migration 20261130180000_review_fixes), so no code
+  // path can forget it. Used as the search index's external version: strictly increasing, unlike
+  // updatedAt, which can repeat when two updates land in the same millisecond.
+  version     Int         @default(0)
 
   batch  Batch  @relation(fields: [batchId], references: [id], onDelete: Cascade)
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -109,7 +116,7 @@ model Email {
   @@unique([batchId, sequence])
   @@index([userId, status, scheduledAt]) // Scheduled tab: soonest first
   @@index([userId, status, updatedAt]) // Sent tab: most recently finished first
-  @@index([status, scheduledAt]) // startup reconcile: find SCHEDULED rows to re-enqueue
+  @@index([status, id]) // reconcile: page through one status in id order without sorting the whole set
   @@index([senderId])
   @@map("emails")
 }

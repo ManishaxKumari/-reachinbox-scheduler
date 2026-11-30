@@ -28,6 +28,7 @@ const emailForIndexSelect = {
   sentAt: true,
   createdAt: true,
   updatedAt: true,
+  version: true,
   previewUrl: true,
   sender: { select: { email: true } },
   batch: { select: { subject: true, body: true } },
@@ -52,19 +53,25 @@ export function toSearchDoc(email: EmailForIndex): EmailSearchDoc {
   };
 }
 
-// Version for Elasticsearch's "external" versioning. updatedAt changes on every write, so a newer row
-// always has a higher version, and ES refuses to overwrite a newer document with an older one.
+// Version for Elasticsearch's "external" versioning: emails.version, which a Postgres trigger bumps on
+// every UPDATE (see the review_fixes migration). It strictly increases, so ES always keeps the newest
+// copy and refuses an older one that arrives late. (updatedAt could repeat within one millisecond.)
 export function versionOf(email: EmailForIndex): number {
-  return email.updatedAt.getTime();
+  return email.version;
 }
 
 export async function loadEmailForIndex(emailId: string): Promise<EmailForIndex | null> {
   return prisma.email.findUnique({ where: { id: emailId }, select: emailForIndexSelect });
 }
 
-// Emails changed at or after `since` (used by the reindex catch-up step).
-export async function loadEmailsUpdatedSince(since: Date): Promise<EmailForIndex[]> {
-  return prisma.email.findMany({ where: { updatedAt: { gte: since } }, select: emailForIndexSelect });
+// Emails changed at or after `since`, one page at a time (used by the reindex catch-up step).
+export async function loadEmailsUpdatedSince(since: Date, afterId: string | undefined, take: number): Promise<EmailForIndex[]> {
+  return prisma.email.findMany({
+    where: { updatedAt: { gte: since }, ...(afterId ? { id: { gt: afterId } } : {}) },
+    orderBy: { id: "asc" },
+    take,
+    select: emailForIndexSelect,
+  });
 }
 
 // Keyset pagination ("id > last id"), optionally limited to one batch.
