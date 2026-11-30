@@ -4,6 +4,10 @@ import nodemailer from "nodemailer";
 import { encrypt } from "../src/lib/crypto";
 import { prisma } from "../src/lib/prisma";
 
+// By default nodemailer caches the first test account and returns that same account on every
+// later createTestAccount() call in this process. We want N different mailboxes, so turn the cache off.
+process.env.ETHEREAL_CACHE = "false";
+
 const DEFAULT_COUNT = 3;
 const MAX_COUNT = 10; // Ethereal accounts are created through a public API; don't flood it
 
