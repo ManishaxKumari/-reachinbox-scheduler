@@ -3,6 +3,7 @@ import type { EmailTab } from "../../api/types";
 import { Pagination } from "../../components/Pagination";
 import { Button, DataTable, EmptyState, PlusIcon, useToast } from "../../components/ui";
 import { useEmailList } from "../../hooks/useEmailList";
+import { useAuth } from "../auth/AuthProvider";
 import { scheduledColumns } from "../scheduled/scheduledColumns";
 import { sentColumns } from "../sent/sentColumns";
 
@@ -36,17 +37,23 @@ export interface EmailTableProps {
 
 export function EmailTable({ tab, page, onPageChange, reloadKey, onCompose }: EmailTableProps) {
   const { toast } = useToast();
+  const { refresh: recheckLogin } = useAuth();
   const { data, loading, error } = useEmailList(tab, page, PAGE_SIZE, reloadKey);
   const config = tabConfig[tab];
 
   // One toast when loading starts failing, not one per background refresh while the API is down.
   const wasFailing = useRef(false);
   useEffect(() => {
+    if (error?.isUnauthorized) {
+      // The session ended (expired, logged out elsewhere): re-check, and ProtectedRoute sends us to /login.
+      recheckLogin();
+      return;
+    }
     if (error && !wasFailing.current) {
       toast({ tone: "error", title: `Couldn't load ${tab} emails`, description: error.message });
     }
     wasFailing.current = Boolean(error);
-  }, [error, tab, toast]);
+  }, [error, tab, toast, recheckLogin]);
 
   // If emails moved away (e.g. the last scheduled one on page 3 was sent), step back to a page that exists.
   useEffect(() => {

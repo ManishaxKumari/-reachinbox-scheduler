@@ -51,6 +51,7 @@ describe("toSearchDoc", () => {
     sentAt: new Date("2026-12-01T10:00:04.000Z"),
     createdAt: new Date("2026-12-01T09:00:00.000Z"),
     updatedAt,
+    version: 7,
     previewUrl: "https://ethereal.email/message/x",
     sender: { email: "s1@ethereal.email" },
     batch: { subject: "Hi", body: "<p>Body</p>" },
@@ -73,8 +74,8 @@ describe("toSearchDoc", () => {
     });
   });
 
-  it("uses updatedAt in ms as the external version", () => {
-    expect(versionOf(row)).toBe(updatedAt.getTime());
+  it("uses the row's trigger-maintained version as the external version", () => {
+    expect(versionOf(row)).toBe(7);
   });
 });
 

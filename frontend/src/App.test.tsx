@@ -87,4 +87,15 @@ describe("app routing and dashboard", () => {
     await userEvent.click(screen.getByRole("tab", { name: "Sent" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load sent emails");
   });
+
+  it("when the session ends mid-use, goes to the login page instead of showing error toasts", async () => {
+    mocked.me
+      .mockResolvedValueOnce({ id: "u1", name: "Ada", email: "a@x.com", avatarUrl: null })
+      .mockRejectedValue(new ApiError(401, "UNAUTHENTICATED", "Login required"));
+    mocked.listEmails.mockRejectedValue(new ApiError(401, "UNAUTHENTICATED", "Login required"));
+    renderAt("/dashboard");
+    expect(await screen.findByRole("link", { name: "Continue with Google" })).toBeInTheDocument();
+    expect(screen.queryByText(/Couldn't load/)).not.toBeInTheDocument();
+  });
 });
+

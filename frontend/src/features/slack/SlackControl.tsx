@@ -3,6 +3,7 @@ import { ApiError } from "../../api/client";
 import { api, authUrls } from "../../api/endpoints";
 import type { SlackStatus } from "../../api/types";
 import { Button, Modal, Spinner, useToast } from "../../components/ui";
+import { useAuth } from "../auth/AuthProvider";
 
 function SlackMark() {
   return (
@@ -16,6 +17,7 @@ function SlackMark() {
 // `refreshKey` changes when the page comes back from Slack's OAuth, so the status is re-read.
 export function SlackControl({ refreshKey }: { refreshKey: number }) {
   const { toast } = useToast();
+  const { refresh: recheckLogin } = useAuth();
   const [status, setStatus] = useState<SlackStatus | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
@@ -23,12 +25,12 @@ export function SlackControl({ refreshKey }: { refreshKey: number }) {
   useEffect(() => {
     const controller = new AbortController();
     api.slackStatus(controller.signal).then(setStatus, (err: unknown) => {
-      if (!controller.signal.aborted) {
-        toast({ tone: "error", title: "Couldn't load Slack status", description: err instanceof ApiError ? err.message : undefined });
-      }
+      if (controller.signal.aborted) return;
+      if (err instanceof ApiError && err.isUnauthorized) return recheckLogin(); // session ended
+      toast({ tone: "error", title: "Couldn't load Slack status", description: err instanceof ApiError ? err.message : undefined });
     });
     return () => controller.abort();
-  }, [refreshKey, toast]);
+  }, [refreshKey, toast, recheckLogin]);
 
   async function disconnect() {
     setDisconnecting(true);
@@ -38,6 +40,7 @@ export function SlackControl({ refreshKey }: { refreshKey: number }) {
       setConfirmOpen(false);
       toast({ tone: "info", title: "Slack disconnected", description: "You won't get rate-limit alerts until you connect again." });
     } catch (err) {
+      if (err instanceof ApiError && err.isUnauthorized) return recheckLogin();
       toast({ tone: "error", title: "Couldn't disconnect Slack", description: err instanceof ApiError ? err.message : undefined });
     } finally {
       setDisconnecting(false);

@@ -53,7 +53,8 @@ export function createApp(): express.Express {
 
   // Security headers (no sniffing, no framing, strict referrer, HSTS in production...). Skipped for
   // Bull Board, whose UI relies on inline scripts that helmet's Content-Security-Policy would block.
-  const securityHeaders = helmet();
+  // HSTS ("always use HTTPS") only makes sense where HTTPS exists, i.e. production.
+  const securityHeaders = helmet({ strictTransportSecurity: env.NODE_ENV === "production" });
   app.use((req, res, next) => (req.path.startsWith(BULL_BOARD_PATH) ? next() : securityHeaders(req, res, next)));
 
   // Only the React app's origin may call the API from a browser, and it may send its cookie

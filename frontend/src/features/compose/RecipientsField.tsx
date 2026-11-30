@@ -37,9 +37,14 @@ export function RecipientsField({ parsed, onChange, error }: RecipientsFieldProp
       setFileProblem("That file is over 5 MB. Split it into smaller lists.");
       return;
     }
-    setFileProblem(null);
-    setFileName(file.name);
-    onChange(parseRecipients(await file.text()));
+    try {
+      const text = await file.text();
+      setFileProblem(null);
+      setFileName(file.name);
+      onChange(parseRecipients(text));
+    } catch {
+      setFileProblem("That file couldn't be read. Is it a plain CSV or text file?");
+    }
   }
 
   function onDrop(event: DragEvent<HTMLLabelElement>) {
@@ -95,7 +100,10 @@ export function RecipientsField({ parsed, onChange, error }: RecipientsFieldProp
             aria-labelledby={`${inputId}-label`}
             aria-describedby={statusId}
             className="sr-only"
-            onChange={(event) => void readFile(event.target.files?.[0])}
+            onChange={(event) => {
+              void readFile(event.target.files?.[0]);
+              event.target.value = ""; // so choosing the same file again (after editing it) fires onChange
+            }}
           />
         </label>
       ) : (

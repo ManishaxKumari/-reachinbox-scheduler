@@ -3,6 +3,7 @@ import { ApiError } from "../../api/client";
 import { api } from "../../api/endpoints";
 import type { ScheduleEmailsResponse } from "../../api/types";
 import { Button, Input, Modal, Textarea, useToast } from "../../components/ui";
+import { useAuth } from "../auth/AuthProvider";
 import { formatWhen, plural } from "../../utils/format";
 import { emptyRecipients, type ParsedRecipients } from "./recipients";
 import { RecipientsField } from "./RecipientsField";
@@ -21,6 +22,7 @@ export interface ComposeModalProps {
 export function ComposeModal({ open, onClose, onScheduled }: ComposeModalProps) {
   const formId = useId();
   const { toast } = useToast();
+  const { refresh: recheckLogin } = useAuth();
 
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
@@ -62,6 +64,18 @@ export function ComposeModal({ open, onClose, onScheduled }: ComposeModalProps) 
       });
       onScheduled(result);
     } catch (err) {
+      if (err instanceof ApiError && err.isUnauthorized) {
+        toast({ tone: "info", title: "Your session ended", description: "Sign in again to schedule these emails." });
+        recheckLogin(); // ProtectedRoute takes the user to /login
+        return;
+      }
+      if (err instanceof ApiError && err.code === "IDEMPOTENCY_KEY_REUSED") {
+        // This compose session already scheduled a batch (e.g. a timed-out request that did succeed),
+        // and the form was changed since. Don't send it again: point the user at what exists.
+        toast({ tone: "info", title: "Already scheduled", description: err.message });
+        onClose();
+        return;
+      }
       if (err instanceof ApiError && err.code === "VALIDATION_ERROR" && err.details.length > 0) {
         setServerErrors(serverErrorsToFields(err.details));
         toast({ tone: "error", title: "Some fields need another look", description: "The server didn't accept them." });
