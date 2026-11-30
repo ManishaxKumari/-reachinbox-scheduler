@@ -1,0 +1,13 @@
+first_name,last_name,email,company,role
+Maya,Fernandes,maya.fernandes@northwind.example.com,Northwind Traders,Head of Growth
+James,Okafor,j.okafor@lumen-studio.example.com,Lumen Studio,Founder
+Priya,Sharma,priya@fieldnotes.example.org,Fieldnotes,Marketing Lead
+Tom,Berg,tom.berg@harbor.example.net,Harbor Labs,CTO
+Lena,Fischer,lena@quietly.example.com,Quietly,Product Manager
+Sam,Ortiz,sam.ortiz@tidepool.example.org,Tidepool,Sales Director
+Aisha,Khan,aisha.khan@brightpath.example.com,Brightpath,Operations
+Daniel,Kim,daniel@copperleaf.example.net,Copperleaf,VP Sales
+Elena,Rossi,elena.rossi@verdant.example.org,Verdant Co,CEO
+"Lovelace, Ada",,ada@analytical.example.com,"Analytical Engines, Ltd",Research
+Maya,Fernandes,MAYA.FERNANDES@northwind.example.com,Northwind Traders,Head of Growth
+Broken,Row,not-an-email@nowhere,Unknown,Unknown
