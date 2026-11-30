@@ -1,0 +1,27 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: rs-postgres
+    environment: { POSTGRES_USER: reachinbox, POSTGRES_PASSWORD: reachinbox, POSTGRES_DB:
+      scheduler }
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U reachinbox -d scheduler"], interval: 5s,
+      retries: 10 }
+  redis:
+    image: redis:7
+    container_name: rs-redis
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports: ["6379:6379"]
+    volumes: [redisdata:/data]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 5s, retries: 10 }
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    container_name: rs-es
+    environment: ["discovery.type=single-node", "xpack.security.enabled=false",
+      "ES_JAVA_OPTS=-Xms512m -Xmx512m"]
+    ports: ["9200:9200"]
+    volumes: [esdata:/usr/share/elasticsearch/data]
+    healthcheck: { test: ["CMD-SHELL", "curl -s http://localhost:9200 >/dev/null || exit 1"],
+      interval: 10s, retries: 20 }
+volumes: { pgdata: {}, redisdata: {}, esdata: {} }
