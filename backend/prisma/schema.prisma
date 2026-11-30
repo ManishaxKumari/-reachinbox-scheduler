@@ -1,0 +1,54 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// Lifecycle of one email. The worker may send only after changing SCHEDULED -> SENDING in a single
+// conditional update. That is the idempotency guard used in Phase 2.
+enum EmailStatus {
+  SCHEDULED
+  SENDING
+  SENT
+  FAILED
+  CANCELLED
+}
+
+model Sender {
+  id        String   @id @default(uuid()) @db.Uuid
+  email     String   @unique
+  name      String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  emails Email[]
+
+  @@map("senders")
+}
+
+model Email {
+  id          String      @id @default(uuid()) @db.Uuid
+  senderId    String      @db.Uuid
+  toAddress   String
+  subject     String
+  body        String
+  scheduledAt DateTime
+  status      EmailStatus @default(SCHEDULED)
+  attempts    Int         @default(0)
+  sentAt      DateTime?
+  messageId   String? // SMTP Message-ID returned after sending
+  previewUrl  String? // Ethereal link for viewing the sent email
+  lastError   String?
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  // Restrict: a sender cannot be deleted while it still has emails.
+  sender Sender @relation(fields: [senderId], references: [id], onDelete: Restrict)
+
+  @@index([status, scheduledAt]) // dashboard lists and finding overdue emails at startup
+  @@index([senderId, status])
+  @@map("emails")
+}
