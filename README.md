@@ -32,8 +32,9 @@ Elasticsearch 8 · Bull Board · React 19 + Vite 8 + Tailwind 4 · Google OAuth 
 11. [Features implemented](#features-implemented)
 12. [API](#api)
 13. [Tests and helper scripts](#tests-and-helper-scripts)
-14. [Assumptions, shortcuts and trade-offs](#assumptions-shortcuts-and-trade-offs)
-15. [Use of an AI assistant](#use-of-an-ai-assistant)
+14. [Deployment](#deployment)
+15. [Assumptions, shortcuts and trade-offs](#assumptions-shortcuts-and-trade-offs)
+16. [Use of an AI assistant](#use-of-an-ai-assistant)
 
 ---
 
@@ -465,6 +466,23 @@ strict with `noUncheckedIndexedAccess`, and there are no `any` types or unsafe c
 | `npm run restart-test -- schedule 50 5000 15` / `-- check <batchId>` | kill -9 test plus a 3-way duplicate check, including IMAP ([docs/restart-test.md](docs/restart-test.md)) |
 | `npm run load-test -- schedule 1200` / `-- watch` | schedule a burst all due at once / print queue counts every 2 s ([docs/bull-board.md](docs/bull-board.md)) |
 | `npm run reindex` | rebuild the search index from Postgres with no downtime (alias swap) |
+
+---
+
+## Deployment
+
+One server, Docker Compose, Caddy with automatic HTTPS: [`docker-compose.prod.yml`](docker-compose.prod.yml),
+[`backend/Dockerfile`](backend/Dockerfile) (one image for the API and the worker),
+[`deploy/web.Dockerfile`](deploy/web.Dockerfile) (built React app + Caddy) and [`deploy/deploy.sh`](deploy/deploy.sh).
+Only ports 80/443 are public; the API, workers and databases sit on Docker's private network.
+
+```bash
+cp deploy/env.prod.example deploy/.env.prod   # set DOMAIN, secrets, OAuth ids
+./deploy/deploy.sh                            # build, migrate, start, wait for health checks
+```
+
+Step-by-step guide (server, DNS, deploy key, Google/Slack URLs, updates, backups, troubleshooting):
+**[docs/deploy.md](docs/deploy.md)**.
 
 ---
 

@@ -1,0 +1,34 @@
+# Two ways to run (set in deploy/.env.prod, see env.prod.example):
+# - Server with its own domain: SITE_ADDRESS is the domain, and Caddy gets a Let's Encrypt certificate
+#   automatically ("localhost" gets Caddy's own local certificate).
+# - Behind an HTTPS tunnel (ngrok): SITE_ADDRESS=:80. The tunnel already terminates HTTPS, so Caddy
+#   serves plain HTTP and trusts the tunnel's X-Forwarded-Proto/For headers (TRUSTED_PROXIES).
+{
+	servers {
+		# Only these peers may tell us the original scheme and client IP. Default: nobody external.
+		trusted_proxies static {$TRUSTED_PROXIES:127.0.0.1/32}
+	}
+}
+
+{$SITE_ADDRESS} {
+	encode zstd gzip
+
+	# Everything the backend answers: API, login callbacks, Bull Board, health check.
+	@backend path /api/* /auth/* /admin/* /health
+	handle @backend {
+		# Caddy sends X-Forwarded-Proto/For; the API trusts TRUST_PROXY_HOPS proxies in production, so it
+		# knows the request was HTTPS (needed for the Secure session cookie) and sees the real client IP.
+		reverse_proxy api:4000
+	}
+
+	# Everything else is the React app.
+	handle {
+		root * /srv/frontend
+		# Vite puts content-hashed files in /assets: their names change when they change, so cache them for a year.
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		# Client-side routes (/dashboard, /login) don't exist as files: serve index.html and let React Router route.
+		try_files {path} /index.html
+		file_server
+	}
+}

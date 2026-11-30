@@ -1,0 +1,10 @@
+# Never send secrets or local build output into the image build.
+.env
+.env.*
+!.env.example
+node_modules
+dist
+coverage
+*.log
+.inspect-*.ts
+.*.tmp.ts

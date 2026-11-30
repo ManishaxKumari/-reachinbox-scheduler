@@ -20,6 +20,10 @@ const EnvSchema = z.object({
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace"]).default("info"),
   // Max size of a JSON request body. A batch of a few thousand recipients needs more than Express's 100kb default.
   HTTP_BODY_LIMIT: z.string().default("2mb"),
+  // Production only: how many reverse proxies sit in front of the API. 1 = Caddy on a server;
+  // 2 = an HTTPS tunnel (ngrok) + Caddy. Too low: every visitor looks like the proxy's IP (shared rate
+  // limits). Too high: clients could fake their IP with an X-Forwarded-For header.
+  TRUST_PROXY_HOPS: positiveInt.max(5).default(1),
   // Reduced to its origin ("http://localhost:5173/" -> "http://localhost:5173"): CORS compares origins
   // exactly, and redirects append paths, so a trailing slash would break both.
   FRONTEND_URL: z.url().transform((url) => new URL(url).origin),

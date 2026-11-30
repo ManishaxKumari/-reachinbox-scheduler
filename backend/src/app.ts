@@ -26,7 +26,7 @@ export function createApp(): express.Express {
   app.disable("x-powered-by");
   // In production the API sits behind a proxy/load balancer that terminates HTTPS. Trusting the first
   // proxy lets Express see the original https scheme, which secure cookies require.
-  if (env.NODE_ENV === "production") app.set("trust proxy", 1);
+  if (env.NODE_ENV === "production") app.set("trust proxy", env.TRUST_PROXY_HOPS);
 
   // One log line per request, tagged with a request id (reused from the X-Request-Id header if sent).
   app.use(

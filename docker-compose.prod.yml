@@ -1,0 +1,122 @@
+# Production stack: one server, everything in Docker, Caddy in front with automatic HTTPS.
+#
+#   docker compose -f docker-compose.prod.yml --env-file deploy/.env.prod up -d --build
+#
+# Only Caddy (web) is reachable from outside (ports 80/443). Postgres, Redis, Elasticsearch, the API
+# and the workers talk on Docker's private network and publish NO ports.
+# Settings come from deploy/.env.prod (copy deploy/env.prod.example). The URLs below are built from
+# DOMAIN and POSTGRES_PASSWORD there, so they can never disagree with each other.
+name: reachinbox
+
+x-backend: &backend
+  image: reachinbox-backend:latest
+  env_file: deploy/.env.prod
+  environment:
+    NODE_ENV: production
+    PORT: "4000"
+    DATABASE_URL: postgresql://reachinbox:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env.prod}@postgres:5432/scheduler
+    REDIS_URL: redis://redis:6379
+    ES_URL: http://elasticsearch:9200
+    FRONTEND_URL: https://${DOMAIN:?set DOMAIN in deploy/.env.prod}
+    GOOGLE_CALLBACK_URL: https://${DOMAIN}/auth/google/callback
+    SLACK_REDIRECT_URI: https://${DOMAIN}/auth/slack/callback
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    elasticsearch: { condition: service_healthy }
+  restart: unless-stopped
+
+services:
+  api:
+    <<: *backend
+    build:
+      context: ./backend
+    command: ["node", "dist/server.js"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    <<: *backend
+    pull_policy: never # the image is built by the api service above, never pulled from a registry
+    command: ["node", "dist/worker-entry.js"]
+    depends_on:
+      api: { condition: service_healthy } # api builds the shared image; start workers after it is up
+    # The worker finishes in-flight sends on SIGTERM (up to 50 s, see worker-entry.ts); give it 60 s
+    # before Docker kills it. More throughput: docker compose ... up -d --scale worker=3
+    stop_grace_period: 60s
+
+  web:
+    build:
+      context: .
+      dockerfile: deploy/web.Dockerfile
+      args:
+        VITE_API_URL: https://${DOMAIN}
+    environment:
+      # Server: the domain (automatic HTTPS). Behind ngrok: ":80" (the tunnel already does HTTPS).
+      SITE_ADDRESS: ${SITE_ADDRESS:-${DOMAIN}}
+      # Who may set X-Forwarded-* headers. Behind ngrok: "private_ranges" (the tunnel reaches Caddy via Docker's network).
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    volumes:
+      - caddy_data:/data # certificates: keep them, or Let's Encrypt rate-limits re-issuing
+      - caddy_config:/config
+    depends_on:
+      api: { condition: service_healthy }
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: reachinbox
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: scheduler
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U reachinbox -d scheduler"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    # appendonly: every write logged to disk, so delayed jobs survive a restart.
+    # noeviction: Redis must never silently delete BullMQ jobs when memory is full.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false # only reachable on the private Docker network
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
+  esdata:
+  caddy_data:
+  caddy_config:
