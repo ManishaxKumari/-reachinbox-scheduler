@@ -1,30 +1,11 @@
 import { defineConfig } from "vitest/config";
+import { testEnv } from "./tests/testEnv.mjs";
 
+// Unit tests: no Docker needed. Integration tests run separately (npm run test:integration).
 export default defineConfig({
   test: {
     include: ["tests/**/*.test.ts"],
-    // Fixed fake env for tests: results never depend on someone's real .env, and no real secrets are used.
-    // dotenv never overrides variables that are already set, so these win over backend/.env.
-    env: {
-      NODE_ENV: "test",
-      LOG_LEVEL: "fatal",
-      FRONTEND_URL: "http://localhost:5173",
-      DATABASE_URL: "postgresql://test:test@localhost:5432/test",
-      REDIS_URL: "redis://localhost:6379",
-      ES_URL: "http://localhost:9200",
-      SESSION_SECRET: "a".repeat(64),
-      ENCRYPTION_KEY: "b".repeat(64),
-      WORKER_CONCURRENCY: "5",
-      MIN_DELAY_MS: "2000",
-      MAX_EMAILS_PER_HOUR_PER_SENDER: "200",
-      GOOGLE_CLIENT_ID: "test-google-id",
-      GOOGLE_CLIENT_SECRET: "test-google-secret",
-      GOOGLE_CALLBACK_URL: "http://localhost:4000/auth/google/callback",
-      SLACK_CLIENT_ID: "test-slack-id",
-      SLACK_CLIENT_SECRET: "test-slack-secret",
-      SLACK_REDIRECT_URI: "https://example.test/auth/slack/callback",
-      BULL_BOARD_USER: "admin",
-      BULL_BOARD_PASS: "test-password-123",
-    },
+    exclude: ["tests/integration/**", "node_modules/**"],
+    env: testEnv,
   },
 });

@@ -1,18 +1,27 @@
 import { env } from "./config/env";
 import { createApp } from "./app";
+import { es } from "./lib/elasticsearch";
 import { logger } from "./lib/logger";
 import { prisma } from "./lib/prisma";
 import { redis } from "./lib/redis";
-import { emailQueue } from "./queue/emailQueue";
+import { sessionRedis } from "./modules/auth/session";
+import { runStartupReconcile } from "./modules/emails/reconcile";
+import { ensureSearchIndexOnStartup } from "./modules/search/indexer";
+import { emailQueue, emailQueueConnection } from "./queue/emailQueue";
 
 const server = createApp().listen(env.PORT, () => {
   logger.info({ port: env.PORT }, `API listening on http://localhost:${env.PORT}`);
+  // Repair Redis from Postgres once per start (missing jobs, abandoned sends). Runs in the
+  // background so the API answers immediately; it never throws.
+  void runStartupReconcile();
+  void ensureSearchIndexOnStartup(); // never throws; search is optional for sending
 });
 
 // If connections refuse to close, exit anyway so the process manager can restart us.
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
-// Graceful shutdown: stop taking new requests, let in-flight ones finish, then close connections.
+// Graceful shutdown, in dependency order: stop taking requests, let in-flight ones finish,
+// then close the queue, Redis and Postgres connections.
 let shuttingDown = false;
 async function shutdown(signal: string, exitCode = 0): Promise<void> {
   if (shuttingDown) return;
@@ -25,7 +34,14 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
   }, SHUTDOWN_TIMEOUT_MS).unref(); // unref: this timer alone must not keep the process alive
 
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  await Promise.allSettled([prisma.$disconnect(), redis.quit(), emailQueue.close()]);
+  await emailQueue.close();
+  await Promise.allSettled([
+    emailQueueConnection.quit(),
+    sessionRedis.quit(),
+    redis.quit(),
+    prisma.$disconnect(),
+    es.close(),
+  ]);
   logger.info("Shutdown complete");
   process.exit(exitCode);
 }

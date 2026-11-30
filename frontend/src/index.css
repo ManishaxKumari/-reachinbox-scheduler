@@ -1,0 +1,29 @@
+@import "tailwindcss";
+/* Design tokens live in tailwind.config.ts (Tailwind v4 still reads a JS/TS config through @config). */
+@config "../tailwind.config.ts";
+
+@layer base {
+  :root {
+    color-scheme: dark; /* native scrollbars, date pickers and form controls render dark too */
+  }
+
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+
+  body {
+    @apply bg-ink-950 font-sans text-base text-ink-300 antialiased;
+    font-feature-settings: "ss01", "cv11"; /* Manrope's rounder alternates: friendlier, less "default" */
+  }
+
+  ::selection {
+    @apply bg-tone-indigo/40 text-ink-100;
+  }
+
+  /* One visible, consistent focus ring for keyboard users; none for mouse clicks. */
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-ink-300;
+  }
+}

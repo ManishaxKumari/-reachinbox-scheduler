@@ -3,7 +3,9 @@ import { Prisma } from "@prisma/client";
 import { AppError } from "../../lib/errors";
 import { logger } from "../../lib/logger";
 import { prisma } from "../../lib/prisma";
-import { EMAIL_JOB_NAME, emailJobOptions, emailQueue } from "../../queue/emailQueue";
+import type { Queue } from "bullmq";
+import { EMAIL_JOB_NAME, type EmailJobData, emailJobOptions, emailQueue } from "../../queue/emailQueue";
+import { indexBatchInBackground } from "../search/indexer";
 import type { ScheduleEmailsInput } from "./schema";
 import { chunk, computeBaseTime, computeDelayMs, pickRoundRobin, scheduledAtFor } from "./scheduling";
 
@@ -23,10 +25,14 @@ interface EmailToEnqueue {
   scheduledAt: Date;
 }
 
-export async function enqueueEmails(emails: readonly EmailToEnqueue[]): Promise<void> {
+// `queue` is a parameter only so tests can use an isolated queue.
+export async function enqueueEmails(
+  emails: readonly EmailToEnqueue[],
+  queue: Queue<EmailJobData> = emailQueue,
+): Promise<void> {
   for (const part of chunk(emails, ENQUEUE_CHUNK_SIZE)) {
     const now = Date.now();
-    await emailQueue.addBulk(
+    await queue.addBulk(
       part.map((email) => ({
         name: EMAIL_JOB_NAME,
         data: { emailId: email.id },
@@ -108,6 +114,9 @@ export async function scheduleBatch(
     }
     throw err;
   }
+
+  // Search indexing: in the background, never awaited, so Elasticsearch can't slow down or fail this request.
+  indexBatchInBackground(batchId);
 
   // Enqueue only after the commit, so a worker can never pick up a job whose row does not exist yet.
   try {

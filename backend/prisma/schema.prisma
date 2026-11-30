@@ -114,18 +114,19 @@ model Email {
 }
 
 // A user's Slack workspace connection, used for the "rate limit hit" alert.
-// Disconnect deletes the row; reconnecting creates a new one. The worker reads it on every alert,
-// so connect/disconnect takes effect immediately.
+// Disconnect sets revokedAt (the row is kept as a record); reconnecting overwrites the row and clears it.
+// The worker reads it on every alert, so connect/disconnect takes effect immediately.
 model SlackConnection {
-  id             String   @id @default(uuid()) @db.Uuid
-  userId         String   @unique @db.Uuid
+  id             String    @id @default(uuid()) @db.Uuid
+  userId         String    @unique @db.Uuid
   teamId         String
   teamName       String?
   channelId      String?
   channelName    String?
   webhookUrlEnc  String // encrypted incoming-webhook URL (anyone holding it can post to the channel)
   accessTokenEnc String? // encrypted bot token, kept so disconnect can revoke it at Slack
-  connectedAt    DateTime @default(now()) @db.Timestamptz(3)
+  connectedAt    DateTime  @default(now()) @db.Timestamptz(3)
+  revokedAt      DateTime? @db.Timestamptz(3) // set on disconnect (or when Slack reports the webhook gone)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 

@@ -25,14 +25,21 @@ const EnvSchema = z.object({
   DATABASE_URL: z.url(),
   REDIS_URL: z.url(),
   ES_URL: z.url(),
+  // Name of the search alias. The real index behind it is versioned ("emails-v1", ...), see esIndex.ts.
+  ES_INDEX: z.string().regex(/^[a-z0-9_-]+$/, "lowercase letters, digits, - and _ only").default("emails"),
 
   SESSION_SECRET: hex64,
+  SESSION_MAX_AGE_DAYS: positiveInt.max(90).default(7), // login lasts this long without activity
   ENCRYPTION_KEY: hex64,
 
   // Scheduler limits: always read from env, never hardcoded.
   WORKER_CONCURRENCY: positiveInt.max(100),
   MIN_DELAY_MS: z.coerce.number().int().min(0),
   MAX_EMAILS_PER_HOUR_PER_SENDER: positiveInt,
+  // Length of one rate-limit window. One hour in real use; tests and demos shrink it to see spill-over fast.
+  RATE_LIMIT_WINDOW_MS: positiveInt.default(3_600_000),
+  // A PROCESSING email untouched for this long is treated as abandoned by a crashed worker.
+  RECONCILE_STALE_PROCESSING_MS: positiveInt.default(5 * 60_000),
   MAX_BATCH_SIZE: positiveInt.default(5000), // most recipients accepted in one schedule request
   EMAIL_MAX_ATTEMPTS: positiveInt.max(20).default(5), // BullMQ attempts per email (first try + retries)
   EMAIL_BACKOFF_MS: positiveInt.default(30_000), // first retry delay; doubles each retry (exponential)
@@ -44,7 +51,9 @@ const EnvSchema = z.object({
   SLACK_CLIENT_ID: nonEmpty,
   SLACK_CLIENT_SECRET: nonEmpty,
   // Slack only accepts HTTPS redirects, so locally this is a tunnel URL (ngrok / cloudflared).
-  SLACK_REDIRECT_URI: z.url({ protocol: /^https$/, error: "must be an https:// URL (use a tunnel locally)" }),
+  // Slack Web API base. Only changed by the integration tests, which point it at a fake Slack server.
+  SLACK_API_URL: z.url().default("https://slack.com/api"),
+  SLACK_REDIRECT_URI:z.url({ protocol: /^https$/, error: "must be an https:// URL (use a tunnel locally)" }),
 
   BULL_BOARD_USER: nonEmpty,
   BULL_BOARD_PASS: z.string().min(12, "must be at least 12 characters"),

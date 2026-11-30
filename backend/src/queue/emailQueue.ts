@@ -20,7 +20,10 @@ export const emailJobOptions: JobsOptions = {
   removeOnFail: false,
 };
 
+// BullMQ does not close a connection it was given, so it is exported for the API's shutdown.
+export const emailQueueConnection = createRedisConnection("failFast");
+
 export const emailQueue = new Queue<EmailJobData>(EMAIL_QUEUE_NAME, {
-  connection: createRedisConnection("failFast"),
+  connection: emailQueueConnection,
   defaultJobOptions: emailJobOptions,
 });

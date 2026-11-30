@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { env } from "../../config/env";
-import { getUserId, requireUser } from "../auth/currentUser";
+import { getUserId } from "../auth/requireAuth";
 import { buildScheduleEmailsSchema, idempotencyKeySchema } from "./schema";
 import { scheduleBatch } from "./service";
 
@@ -15,7 +15,7 @@ const STATUS_BY_OUTCOME = {
 
 export const emailsRouter = Router();
 
-emailsRouter.post("/schedule", requireUser, async (req, res) => {
+emailsRouter.post("/schedule", async (req, res) => {
   // parse() throws a ZodError on bad input; the central error handler turns it into a 400.
   const input = scheduleEmailsSchema.parse(req.body);
   const idempotencyKey = idempotencyKeySchema.parse(req.header("Idempotency-Key"));

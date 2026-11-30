@@ -1,6 +1,5 @@
 import type { Sender } from "@prisma/client";
-import nodemailer, { type Transporter } from "nodemailer";
-import type SMTPTransport from "nodemailer/lib/smtp-transport";
+import nodemailer from "nodemailer";
 import { decrypt } from "../../lib/crypto";
 
 export interface OutgoingMail {
@@ -8,7 +7,7 @@ export interface OutgoingMail {
   subject: string;
   html: string;
   // We choose the Message-ID ourselves (built from the email id), so a retry after an unclear
-  // SMTP timeout reuses the same id and can be traced. See the idempotency notes in README.
+  // SMTP timeout reuses the same id and the duplicate can be traced. See messageIdFor().
   messageId: string;
 }
 
@@ -17,21 +16,21 @@ export interface SentMail {
   previewUrl: string | null; // Ethereal web link to view the message; null for non-Ethereal SMTP
 }
 
-type SmtpTransporter = Transporter<SMTPTransport.SentMessageInfo>;
-
 // SMTP timeouts. nodemailer's defaults are up to 10 minutes, far longer than a BullMQ job lock,
 // so a hung server would make the job look "stalled". Fail fast and let BullMQ retry instead.
+// Worst case per send is about 10 + 10 + 20 = 40 s, kept below the worker's lockDuration.
 const CONNECTION_TIMEOUT_MS = 10_000;
 const GREETING_TIMEOUT_MS = 10_000;
 const SOCKET_TIMEOUT_MS = 20_000;
 
-// One transporter per sender, reused across sends (it holds connection settings, not counters).
-const transporters = new Map<string, SmtpTransporter>();
+// Stable Message-ID for an email: the same email always gets the same id, on every attempt.
+export function messageIdFor(emailId: string): string {
+  return `<${emailId}@reachinbox.local>`;
+}
 
-function getTransporter(sender: Sender): SmtpTransporter {
-  const cached = transporters.get(sender.id);
-  if (cached) return cached;
-
+export async function sendMail(sender: Sender, mail: OutgoingMail): Promise<SentMail> {
+  // A new transporter per send keeps this module free of shared mutable state. A non-pooled
+  // nodemailer transporter opens a new SMTP connection for every message anyway, so caching it saves nothing.
   const transporter = nodemailer.createTransport({
     host: sender.smtpHost,
     port: sender.smtpPort,
@@ -41,20 +40,19 @@ function getTransporter(sender: Sender): SmtpTransporter {
     greetingTimeout: GREETING_TIMEOUT_MS,
     socketTimeout: SOCKET_TIMEOUT_MS,
   });
-  transporters.set(sender.id, transporter);
-  return transporter;
-}
 
-export async function sendMail(sender: Sender, mail: OutgoingMail): Promise<SentMail> {
-  const info = await getTransporter(sender).sendMail({
-    // Address object instead of a "Name <addr>" string: nodemailer handles quoting/escaping.
-    from: { name: sender.name ?? sender.email, address: sender.email },
-    to: mail.to,
-    subject: mail.subject,
-    html: mail.html,
-    messageId: mail.messageId,
-  });
-
-  const previewUrl = nodemailer.getTestMessageUrl(info); // returns false when not sent via Ethereal
-  return { messageId: info.messageId, previewUrl: previewUrl === false ? null : previewUrl };
+  try {
+    const info = await transporter.sendMail({
+      // Address object instead of a "Name <addr>" string: nodemailer handles quoting/escaping.
+      from: { name: sender.name ?? sender.email, address: sender.email },
+      to: mail.to,
+      subject: mail.subject,
+      html: mail.html,
+      messageId: mail.messageId,
+    });
+    const previewUrl = nodemailer.getTestMessageUrl(info); // false when not sent via Ethereal
+    return { messageId: info.messageId, previewUrl: previewUrl === false ? null : previewUrl };
+  } finally {
+    transporter.close();
+  }
 }

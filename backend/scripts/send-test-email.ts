@@ -3,7 +3,7 @@
 //        npm run send:test -- someone@example.com
 import { randomUUID } from "node:crypto";
 import { prisma } from "../src/lib/prisma";
-import { sendMail } from "../src/modules/senders/mailer";
+import { messageIdFor, sendMail } from "../src/modules/senders/mailer";
 
 async function main(): Promise<void> {
   const sender = await prisma.sender.findFirst({ orderBy: { createdAt: "asc" } });
@@ -14,7 +14,7 @@ async function main(): Promise<void> {
     to,
     subject: "ReachInbox scheduler test email",
     html: `<p>Test email sent at ${new Date().toISOString()} from <b>${sender.email}</b>.</p>`,
-    messageId: `<test-${randomUUID()}@reachinbox.local>`,
+    messageId: messageIdFor(`test-${randomUUID()}`),
   });
 
   console.log(`From:       ${sender.email}`);
