@@ -1,0 +1,10 @@
+{
+  // Build config: compiles only the app (src/) into dist/. Scripts and tests run with tsx/vitest instead.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src"]
+}

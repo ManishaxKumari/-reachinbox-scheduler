@@ -1,5 +1,8 @@
-node_modules
-dist 
-backend/.env 
-.env
+node_modules/
+dist/
 *.log
+
+# Real env files hold secrets: never commit them. Only .env.example is tracked.
+.env
+.env.*
+!.env.example

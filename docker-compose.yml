@@ -1,27 +1,61 @@
+# Local infrastructure: Postgres (source of truth), Redis (BullMQ + rate limits), Elasticsearch (search).
+# Start with: docker compose up -d     Check with: docker compose ps   (all should say "healthy")
 services:
   postgres:
     image: postgres:16
     container_name: rs-postgres
-    environment: { POSTGRES_USER: reachinbox, POSTGRES_PASSWORD: reachinbox, POSTGRES_DB:
-      scheduler }
-    ports: ["5432:5432"]
-    volumes: [pgdata:/var/lib/postgresql/data]
-    healthcheck: { test: ["CMD-SHELL", "pg_isready -U reachinbox -d scheduler"], interval: 5s,
-      retries: 10 }
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: reachinbox
+      POSTGRES_PASSWORD: reachinbox # local-only dev password, not a real secret
+      POSTGRES_DB: scheduler
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U reachinbox -d scheduler"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   redis:
     image: redis:7
     container_name: rs-redis
+    restart: unless-stopped
+    # appendonly: every write is logged to disk, so delayed jobs survive a Redis restart.
+    # noeviction: Redis must never silently delete keys (BullMQ jobs) when memory is full.
     command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
-    ports: ["6379:6379"]
-    volumes: [redisdata:/data]
-    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 5s, retries: 10 }
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
     container_name: rs-es
-    environment: ["discovery.type=single-node", "xpack.security.enabled=false",
-      "ES_JAVA_OPTS=-Xms512m -Xmx512m"]
-    ports: ["9200:9200"]
-    volumes: [esdata:/usr/share/elasticsearch/data]
-    healthcheck: { test: ["CMD-SHELL", "curl -s http://localhost:9200 >/dev/null || exit 1"],
-      interval: 10s, retries: 20 }
-volumes: { pgdata: {}, redisdata: {}, esdata: {} }
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false # local dev only; production would keep security on
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - "9200:9200"
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    healthcheck:
+      # A single node never gets "green" (replicas have nowhere to go), so "yellow" counts as healthy.
+      test: ["CMD-SHELL", "curl -fs 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+
+volumes:
+  pgdata:
+  redisdata:
+  esdata:

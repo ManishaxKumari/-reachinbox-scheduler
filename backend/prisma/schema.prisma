@@ -7,48 +7,127 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-// Lifecycle of one email. The worker may send only after changing SCHEDULED -> SENDING in a single
-// conditional update. That is the idempotency guard used in Phase 2.
+// Conventions:
+// - Every timestamp is `timestamptz`: Postgres stores an exact instant (UTC), so no time zone mistakes.
+// - Secrets (SMTP passwords, Slack webhook/token) are stored encrypted (AES-256-GCM with ENCRYPTION_KEY),
+//   in columns ending in `Enc`.
+// - Postgres is the source of truth. Redis only holds jobs and counters that can be rebuilt from it.
+
+// Lifecycle of one email:
+//   SCHEDULED  -> waiting for its time (a rate-limit spill stays SCHEDULED with a later scheduledAt)
+//   PROCESSING -> claimed by a worker and about to send over SMTP (claim = one conditional UPDATE)
+//   SENT       -> SMTP server accepted it
+//   FAILED     -> permanent error, retries used up, or outcome unknown after a crash mid-send
 enum EmailStatus {
   SCHEDULED
-  SENDING
+  PROCESSING
   SENT
   FAILED
-  CANCELLED
 }
 
-model Sender {
+model User {
   id        String   @id @default(uuid()) @db.Uuid
-  email     String   @unique
-  name      String?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  googleId  String   @unique // stable Google account id ("sub"); email and name can change
+  email     String
+  name      String
+  avatarUrl String?
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  batches         Batch[]
+  emails          Email[]
+  slackConnection SlackConnection?
+
+  @@map("users")
+}
+
+// Global pool of Ethereal SMTP accounts, created by a seed script and shared by all users.
+// Rate limits are per sender, so they protect each sending account no matter who scheduled the email.
+model Sender {
+  id          String   @id @default(uuid()) @db.Uuid
+  email       String   @unique
+  name        String?
+  smtpHost    String
+  smtpPort    Int
+  smtpSecure  Boolean  @default(false) // true = TLS from the start (port 465); false = STARTTLS (587)
+  smtpUser    String
+  smtpPassEnc String // encrypted SMTP password
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @db.Timestamptz(3)
 
   emails Email[]
 
   @@map("senders")
 }
 
+// One "Schedule" click in the Compose form. Subject and body live here once, not copied into every email.
+model Batch {
+  id             String   @id @default(uuid()) @db.Uuid
+  userId         String   @db.Uuid
+  // From the Idempotency-Key header: a repeated submit with the same key returns the existing batch
+  // instead of scheduling everything twice. Postgres allows many NULLs in a unique index, so it is optional.
+  idempotencyKey String?
+  subject        String
+  body           String
+  startAt        DateTime @db.Timestamptz(3)
+  delayMs        Int // planned gap between emails in this batch (Compose "delay")
+  hourlyLimit    Int // per-batch hourly cap (Compose "hourly limit"); the env per-sender cap also applies
+  total          Int // number of recipients after de-duplication
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  emails Email[]
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt])
+  @@map("batches")
+}
+
 model Email {
   id          String      @id @default(uuid()) @db.Uuid
+  batchId     String      @db.Uuid
+  userId      String      @db.Uuid // copied from the batch so the dashboard tabs filter without a join
   senderId    String      @db.Uuid
-  toAddress   String
-  subject     String
-  body        String
-  scheduledAt DateTime
+  sequence    Int // 0-based position in the batch; keeps the original order when emails spill to a later hour
+  toEmail     String // stored lowercased, so the unique index below de-duplicates case-insensitively
+  scheduledAt DateTime    @db.Timestamptz(3) // the true next send time (updated when a rate limit pushes it later)
   status      EmailStatus @default(SCHEDULED)
   attempts    Int         @default(0)
-  sentAt      DateTime?
-  messageId   String? // SMTP Message-ID returned after sending
-  previewUrl  String? // Ethereal link for viewing the sent email
+  sentAt      DateTime?   @db.Timestamptz(3)
+  messageId   String?     @unique // SMTP Message-ID; unique so one email can never be recorded as two sends
+  previewUrl  String? // Ethereal link to view the sent message
   lastError   String?
-  createdAt   DateTime    @default(now())
-  updatedAt   DateTime    @updatedAt
+  createdAt   DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime    @updatedAt @db.Timestamptz(3)
 
-  // Restrict: a sender cannot be deleted while it still has emails.
+  batch  Batch  @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Restrict: a sender cannot be deleted while emails still point at it.
   sender Sender @relation(fields: [senderId], references: [id], onDelete: Restrict)
 
-  @@index([status, scheduledAt]) // dashboard lists and finding overdue emails at startup
-  @@index([senderId, status])
+  @@unique([batchId, toEmail]) // same address twice in one batch is impossible, even if the API check is skipped
+  @@unique([batchId, sequence])
+  @@index([userId, status, scheduledAt]) // Scheduled / Sent tabs, newest or soonest first
+  @@index([status, scheduledAt]) // startup reconcile: find SCHEDULED rows to re-enqueue
+  @@index([senderId])
   @@map("emails")
+}
+
+// A user's Slack workspace connection, used for the "rate limit hit" alert.
+// Disconnect deletes the row; reconnecting creates a new one. The worker reads it on every alert,
+// so connect/disconnect takes effect immediately.
+model SlackConnection {
+  id             String   @id @default(uuid()) @db.Uuid
+  userId         String   @unique @db.Uuid
+  teamId         String
+  teamName       String?
+  channelId      String?
+  channelName    String?
+  webhookUrlEnc  String // encrypted incoming-webhook URL (anyone holding it can post to the channel)
+  accessTokenEnc String? // encrypted bot token, kept so disconnect can revoke it at Slack
+  connectedAt    DateTime @default(now()) @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("slack_connections")
 }
