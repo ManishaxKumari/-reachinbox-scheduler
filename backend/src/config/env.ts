@@ -30,7 +30,7 @@ const EnvSchema = z.object({
   DB_POOL_SIZE: positiveInt.max(200).optional(),
   REDIS_URL: z.url(),
   ES_URL: z.url(),
-  // Name of the search alias. The real index behind it is versioned ("emails-v1", ...), see esIndex.ts.
+  // Name of the search alias. The real index behind it is dated ("emails-<timestamp>"), see esIndex.ts.
   ES_INDEX: z.string().regex(/^[a-z0-9_-]+$/, "lowercase letters, digits, - and _ only").default("emails"),
 
   SESSION_SECRET: hex64,
@@ -60,10 +60,10 @@ const EnvSchema = z.object({
   GOOGLE_CALLBACK_URL: z.url(),
   SLACK_CLIENT_ID: nonEmpty,
   SLACK_CLIENT_SECRET: nonEmpty,
-  // Slack only accepts HTTPS redirects, so locally this is a tunnel URL (ngrok / cloudflared).
   // Slack Web API base. Only changed by the integration tests, which point it at a fake Slack server.
   SLACK_API_URL: z.url().default("https://slack.com/api"),
-  SLACK_REDIRECT_URI:z.url({ protocol: /^https$/, error: "must be an https:// URL (use a tunnel locally)" }),
+  // Slack only accepts HTTPS redirects, so locally this is a tunnel URL (ngrok / cloudflared).
+  SLACK_REDIRECT_URI: z.url({ protocol: /^https$/, error: "must be an https:// URL (use a tunnel locally)" }),
 
   BULL_BOARD_USER: nonEmpty,
   BULL_BOARD_PASS: z.string().min(12, "must be at least 12 characters"),
